@@ -1,39 +1,46 @@
 # Requirements matrix
 
-Maps each assignment requirement (PROJECT_SPEC.md §2) and MVP item (§3) to the code that implements it and the evidence for it.
-Status: **Done** = implemented and tested (see TESTING.md) · **Built, untested** = code exists, tests waiting for setup · **Partial** · **Not started**.
+Maps each assignment requirement (PROJECT_SPEC.md §2) and MVP item (§3) to the code that implements it and the evidence for it. Reviewed against the recorded evidence on 2026-12-20 (submission code = tag `candidate-2`, commit `de7af7b`).
+
+Status words (used only in this sense):
+- **Verified**: implemented, and a check was actually run with a recorded result (TESTING.md section given).
+- **Partially verified**: implemented; some parts were checked, others not (listed).
+- **Implemented, not run**: the code exists, but no check of it was run and recorded.
+- **Not implemented**: no code.
+
+"Automated, disposable project" means `npm run test:integration` against a separate Supabase project with throwaway users, 44/44 passed twice on 2026-12-20 (TESTING §3.0.7–3.0.10).
 
 ## Assignment requirements (§2)
 
 | Requirement | Implementation | Files | Status | Evidence |
 |---|---|---|---|---|
-| Back-end + front-end | Next.js App Router. Server Components, Server Actions and a Route Handler on the back end; React UI on the front end | `app/`, `lib/` | Done | Build output, TESTING 1.1 |
-| User session management | Supabase Auth (email + password + email confirmation). Session in cookies via `@supabase/ssr`; `proxy.ts` refreshes the token on every request; protected pages re-check the user on the server | `proxy.ts`, `lib/supabase/*`, `lib/auth.ts`, `app/auth/*`, `app/login`, `app/signup`, `app/account`, `app/wishlist` | Done, tested | TESTING 1.3 and 3.1 (21/21 PASS, 2026-12-20); email-link steps A1/A4/A5 in 3.2 are manual |
-| External API via back-end | CheapShark is called only from `lib/cheapshark.ts` (`server-only`), cached 10 min with `use cache` + `cacheLife` | `lib/cheapshark.ts` | Done | No `cheapshark.com/api` requests in the browser's network tab |
-| Responsive design | Mobile-first Tailwind, checked at 360 px and 1280 px | `components/`, `app/` | Partial | Price pages checked; auth pages not yet checked at 360 px; 768 px not yet checked |
-| SEO | SSR, `generateMetadata` on every page, canonical + Open Graph on game pages, `noindex` on search/auth/account pages, semantic HTML, one `<h1>` per page | `app/**/page.tsx` | Partial | `sitemap.xml`, `robots.txt`, JSON-LD not started |
-| Database communication | Supabase Postgres: `profiles`, `wishlist_items`, `price_snapshots`. Reads via RLS-protected queries; writes of price history via the server | `supabase/migrations/`, `app/account`, `app/wishlist`, `lib/priceHistory.ts` | Done, tested | TESTING 1.2 (PGlite), D1 on Supabase, 3.1 integration (2026-12-20) |
-| UI/UX best practices | Loading skeletons, empty and error states, labelled forms with linked error messages, skip link, visible focus | `components/`, `app/**/loading.tsx`, `app/**/error.tsx` | Partial | Lighthouse and usability test not run yet |
-| Web security | zod on every input; RLS + column GRANTs; secrets only in env; open-redirect protection; Server Actions (POST + Origin check, CSRF); SameSite=Lax cookies; no user enumeration in auth messages | `lib/validation.ts`, `supabase/migrations/`, `app/auth/actions.ts` | Partial | TESTING 1.2, 1.3. Security headers (CSP etc.) and API rate limiting not started |
+| Back-end + front-end | Next.js App Router: Server Components, Server Actions and a Route Handler on the back end; React UI on the front end | `app/`, `lib/`, `components/` | Verified | Fresh GitHub clone of `candidate-2`: `npm ci`, lint, typecheck, 128 unit tests, build 11/11, `npm start` (TESTING §3.0.6) |
+| User session management | Supabase Auth (email + password + confirmation). Session cookies via `@supabase/ssr`; `proxy.ts` refreshes tokens and keeps cookie changes on redirects; pages and actions check the user with the Auth server; "service unavailable" handled separately from "logged out" | `proxy.ts`, `lib/supabase/*`, `lib/auth.ts`, `app/auth/*`, `app/login`, `app/signup`, `app/account`, `app/wishlist` | Partially verified | Automated, disposable project: log-in, wrong password, unconfirmed user, session cookie, token refresh, logout (also when Supabase fails), revoked session, outage, return paths (A1–A3, S1, S3, L1, L1a–d, M1a–c). **Not run:** the confirmation-email link (needs a real inbox; TESTING 3.2 A1/A4/A5) |
+| External API via back-end | CheapShark only from `lib/cheapshark.ts` (`server-only`), cached 10 min (`use cache` + `cacheLife`), timeouts and partial failures handled | `lib/cheapshark.ts` | Verified | Offline app test O6: every CheapShark request was made by the server and answered by the fixture server; O13–O15 provider failures (TESTING §3.0.3) |
+| Responsive design | Mobile-first Tailwind | `components/`, `app/` | Partially verified | Public and auth pages at 360, 768 and 1280 px: no horizontal scroll, one `<h1>` (TESTING §3.0.11). **Not run:** logged-in pages (/account, /wishlist) at 360 and 768 px |
+| SEO | SSR, `generateMetadata` on every page, canonical + Open Graph on game pages, `noindex` on search/auth/account pages, semantic HTML, one `<h1>` per page | `app/**/page.tsx` | Partially verified | Lighthouse SEO: home 100, game page 91, login 60 (by design: `noindex`) (TESTING §3.0.11). **Not implemented:** `sitemap.xml`, `robots.txt`, JSON-LD |
+| Database communication | Supabase Postgres: `profiles`, `wishlist_items`, `price_snapshots`; RLS on every table; column-level grants; wishlist limit trigger | `supabase/migrations/`, `app/wishlist`, `lib/priceHistory.ts` | Verified | `rls_check.sql` on a local Postgres engine (PGlite, 4 privilege setups); automated, disposable project (I1–I5, D3–D7, W1–W3, H1–H5, L2a–b, M7a–e); live project rights check before/after the L2 and M7 migrations (DATABASE.md) |
+| UI/UX best practices | Loading skeletons, empty and error states, labelled forms with linked error messages, skip link, visible focus, live result messages | `components/`, `app/**/loading.tsx`, `app/**/error.tsx` | Partially verified | Lighthouse accessibility 100 on home, game and login (mobile and desktop); keyboard order and visible focus on home; form errors linked with `aria-describedby`; wishlist feedback and focus (TESTING §3.0.8, §3.0.11). **Not run:** real screen reader, usability test with users |
+| Web security | zod on all input; RLS + column grants; secrets only in env; return-path allow-list; Server Actions (POST + Origin check); `private, no-store` on cookie-setting responses; no user enumeration in auth messages | `lib/validation.ts`, `supabase/migrations/`, `app/auth/actions.ts`, `lib/supabase/proxy.ts` | Partially verified | Unit tests (validation, return paths); automated, disposable project (I1–I3, D4–D6, L2a–b, M7e, L1a, L1d, M1a–c); no secret values in tracked files or history (TESTING §3.0.11). **Implemented, not run:** CSRF Origin check (framework behaviour, no negative test). **Not implemented:** security headers (CSP etc.), own rate limiting |
 
 ## MVP scope (§3)
 
-| # | Item | Status | Notes |
+| # | Item | Status | Evidence / notes |
 |---|---|---|---|
-| 1 | Home: top deals + search bar | Done | |
-| 2 | Search by title | Done | |
-| 3 | Game page: offers, cheapest ever, Buy or Wait | Done | Rule in `lib/dealLogic.ts` |
-| 4 | Auth: sign up, log in, log out | Done, tested | Integration test 21/21 PASS; sign-up email link to be checked by hand (TESTING 3.2) |
-| 5 | Wishlist: add/remove, target price, "target reached" | Done, tested (data + pages); browser clicks W1–W7 manual | Add/remove on the game page, target price + remove on `/wishlist`, "Target reached" from today's best price (`lib/dealLogic.ts` `isTargetReached`, unit-tested). Server Actions in `app/wishlist/actions.ts`. Limit 50 games (database trigger). Live tests: TESTING §3 |
-| 6 | SEO + responsive + security basics | Partial | See table above |
-| 7 | Deployed on Vercel | Not started | |
+| 1 | Home: top deals + search bar | Verified | Offline O2, O11; layouts and Lighthouse (§3.0.11) |
+| 2 | Search by title | Verified | Offline O3, O10. Known limitation K1: CheapShark's search does not understand abbreviations ("gta 5") |
+| 3 | Game page: offers, cheapest ever, Buy or Wait | Verified | Offline O4, O7–O9, O13–O15; unit tests for `lib/dealLogic.ts` (BUY within 10 % of the all-time low, integer cents) |
+| 4 | Auth: sign up, log in, log out | Partially verified | Automated, disposable project (see session management). Confirmation-email link: not run |
+| 5 | Wishlist: add/remove, target price, "target reached" | Verified | Automated, disposable project (W1–W3, I4, I5, D7, M7a–e, M1a, M1c); browser check of feedback and focus (§3.0.8); owner's smoke test on the live project after the L2/M7 migrations (2026-12-20, owner-reported) |
+| 6 | SEO + responsive + security basics | Partially verified | See the table above |
+| 7 | Deployed on Vercel | Not implemented | Not deployed; README "Release" section is a placeholder |
 
 ## Approved extensions (§3a)
 
 | Extension | Status |
 |---|---|
-| Advanced discovery and filtering | Not started |
-| Steam and Metacritic ratings | Not started |
-| URL-based filter state | Not started |
-| Price history from real observations | Collection built and verified live (`price_snapshots`, `components/PriceSnapshotRecorder.tsx`); chart not started |
-| Custom visual identity | Done: "departure board" design system (`app/globals.css` tokens), top-3 deals carousel, Steam artwork banners, savings receipt, Deal Rating as rarity. Checked at 360 px and 1280 px, WCAG AA contrast (TESTING 1.6) |
+| Advanced discovery and filtering | Not implemented |
+| Steam and Metacritic ratings | Not implemented (the CheapShark deal rating is shown) |
+| URL-based filter state | Not implemented |
+| Price history from real observations | Collection: Verified (H1–H5, one row per game per UTC day, dated by observation time). Chart: Not implemented |
+| Custom visual identity | Verified: "departure board" design, top-3 carousel, savings receipt, deal rating as rarity; WCAG AA contrast (TESTING 1.6); layouts at 360/768/1280 px (§3.0.11) |

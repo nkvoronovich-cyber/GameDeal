@@ -100,6 +100,8 @@ Not checked by me: the logged-in wishlist page in the browser (covered by integr
 
 | ID | Found | Issue | Evidence | Status |
 |---|---|---|---|---|
+| K2 | 2026-12-20, M11 check | **The email is not kept after a failed log-in or sign-up.** React resets the form after a Server Action and the email inputs have no `defaultValue`, so the user types the email again. | §3.0.11 | Open (small fix: `defaultValue={state.email}`); not changed because of the feature freeze before submission. |
+| K3 | 2026-12-20, H3 check | **Not-found game page without JavaScript is nearly empty.** `notFound()` is reached after streaming has started, so the server HTML carries only the 404 marker and the heading is rendered by JavaScript. Fine in a normal browser (one `<h1>`, search, link home). | §3.0.6 (candidate-2 record) | Open |
 | K1 | 2026-12-20, by the student, manual search | **Search does not understand abbreviations and returns unrelated games.** `/search?q=gta 5` shows "The Bogtavern", "Dragon Song Tavern" and "Seiga Kaku…", not GTA V. | Same results straight from the CheapShark API, so it is their search, not our code: `gta 5` → Bogtavern, Dragon Song Tavern, Seiga Kaku; `gta` → RagTag, Burg Tag, Flying Tank…; `gtav` → Bogtavern, Dragon Song Tavern. CheapShark matches the letters anywhere in the title with spaces removed ("bo**g ta**vern", "amazin**g Ta**oist"). The full name works: `grand theft auto 5` and `grand theft auto v` both return "Grand Theft Auto V Enhanced" first. | Open. Possible fixes (need approval): a small list of common abbreviations expanded before searching (gta → grand theft auto, cod → call of duty, …); ranking results so titles whose *words* start with the query come first; a "No exact match, try the full title" hint when no result contains the query as a whole word. |
 
 ## 2. Supabase setup (manual, needed before section 3)
@@ -447,6 +449,38 @@ Independent checks are unchanged and still tested: P1 (proxy), S1/I4/I5 (pages),
 **NOT RUN:** an outage in which the signing keys (JWKS) cannot be fetched either. The proxy would then treat the visitor like the outage above (no redirect) and the page would show "not responding"; this follows from the code but was not simulated.
 
 Also run for M6, L1 and M1 together: fresh workspace (tracked + new files only, no env files, `npm ci`) lint, typecheck, 128 unit tests, build: PASS. `npm run test:offline-app`: 15/15.
+
+### 3.0.11 Final UX verification and submission checks (audit tasks M11, H3), 2026-12-20
+
+No code was changed for this section. Production build (`npm run build` + `npm start`, code = `candidate-2`) with the live project's public settings, in the in-app browser (Chromium) and Microsoft Edge 159 (headless, for Lighthouse). Only pages that need no login were checked here; the logged-in pages were checked in §3.0.8 at the browser pane's default width only.
+
+**Layout** (horizontal scroll = page wider than the window):
+
+| Page | 360 px | 768 px | 1280 px |
+|---|---|---|---|
+| `/`, `/search?q=batman`, `/game/612`, `/login`, `/signup`, `/game/999999999` (not found) | PASS: no horizontal scroll, one `<h1>` each | PASS: same | PASS: same |
+
+**Keyboard and focus** (home page, 12 × Tab from the top): order skip link → logo → Log in → Sign up → search field → Search → carousel → its three deal links → Previous / dot buttons; every stop showed a 2 px solid yellow (#F5C518) outline: PASS.
+
+**Form feedback** (sign-up, password "abc"): the server answers "Password must be at least 8 characters." under the field, linked by `aria-describedby`, `aria-invalid="true"`, focus on the password field: PASS. Found: the **email field is emptied** after the failed submit (K2).
+
+**Lighthouse 13.9.1** (Edge 159 headless, local production server):
+
+| Page | Form factor | Performance | Accessibility | Best Practices | SEO |
+|---|---|---|---|---|---|
+| `/` | mobile / desktop | 99 / 100 | 100 / 100 | 100 / 100 | 100 / 100 |
+| `/game/612` | mobile / desktop | 99 / 100 | 100 / 100 | 100 / 100 | 91 / 91 |
+| `/login` | mobile / desktop | 100 / 100 | 100 / 100 | 100 / 100 | 60 / 60 |
+
+SEO notes: `/login` fails only "is-crawlable", because log-in pages are `noindex` on purpose. `/game/612` fails only "meta-description": the description exists, but Next.js 16 streams metadata into `<body>` for normal browsers and Googlebot (which runs JavaScript) and puts it in `<head>` only for HTML-limited bots; checked with `curl`: a browser and Googlebot user agent get it after `</head>`, `facebookexternalhit` gets it inside `<head>`. Local results on a fast machine; a deployed site would score differently.
+
+**Submission checks (H3):**
+- Code since `candidate-2`: only documentation files changed (`git diff --name-only de7af7b HEAD`).
+- Fresh GitHub clone of `candidate-2`: see §3.0.6.
+- Secrets: the real values from `.env.local` and `.env.integration` were searched (without printing them) in all tracked files and the whole git history: 0 matches. Only `.env.example` and `.env.integration.example` are tracked; the only key-like strings are test placeholders (`sb_secret_disposable_example`, `sb_secret_unreachable`).
+- An error "blocking-prerender-current-time" seen in a `next dev` terminal points to `app/game/[id]/page.tsx` code from commit `eeb60db`, which has since moved to `components/PriceSnapshotRecorder.tsx`; it was not reproduced in this session. NOT RUN: a fresh `next dev` check for it.
+
+**NOT RUN:** logged-in pages at 360 and 768 px; a real screen reader; Safari / Firefox; Lighthouse on a deployed site.
 
 ### 3.1 Automated integration test (`npm run test:integration`)
 
