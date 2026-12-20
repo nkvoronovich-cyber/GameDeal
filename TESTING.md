@@ -502,6 +502,25 @@ Code changed after `candidate-2`: `app/sitemap.ts`, `app/robots.ts`, JSON-LD on 
 
 **NOT RUN:** logged-in wishlist page in the browser with the CSP (its covers use the same image hosts as the home page); wishlist rate limit end-to-end (unit-tested only); `Secure` cookie flag (needs an https site); a fresh GitHub clone of this revision.
 
+### 3.0.13 Live deployment on Vercel, 2026-12-20
+
+Commit `5a59447` (the change in §3.0.12) pushed to `main`; Vercel built it for production at https://game-deal-brown.vercel.app with `SITE_URL=https://game-deal-brown.vercel.app` (Production environment only). Checked from outside with `curl` and the in-app Chromium browser, logged out.
+
+| Check | Result |
+|---|---|
+| GitHub `main` (`git ls-remote`) | PASS: `5a59447` |
+| `SITE_URL` reached the build | PASS: canonical link is `https://game-deal-brown.vercel.app`; no `localhost:3000` in the home page; the CSP ends with `upgrade-insecure-requests` (added only when `SITE_URL` is https) |
+| Response headers on `/` | PASS: CSP without `'unsafe-eval'`, X-Frame-Options DENY, nosniff, Referrer-Policy, Permissions-Policy; no `X-Powered-By` |
+| `/robots.txt` | PASS: same disallow list as §3.0.12; `Sitemap: https://game-deal-brown.vercel.app/sitemap.xml` |
+| `/sitemap.xml` | PASS: home page and game pages, all with the public address |
+| JSON-LD on `/game/340618` | PASS: `Product` with the public `url` |
+| `/wishlist` logged out | PASS: 307 → `/login?next=%2Fwishlist` |
+| Browser console on `/`, `/login`, `/game/340618` | **FAIL** on `/` and `/login`: React error #418 (hydration mismatch) on every load; React then redraws the page in the browser and it still works. `/game/340618`: no error. Not seen on the local production build (§3.0.12). |
+
+**Hydration error, likely cause (not confirmed):** `htmlLimitedBots: /.*/` (§3.0.12) makes Next.js treat every browser as an HTML-limited bot, and with Cache Components such requests "skip the prerendered shell" (Next.js streaming guide). On Vercel, `/` and `/login` are served from the CDN's prerendered copy (`X-Vercel-Cache: HIT` / `PRERENDER`), so the HTML and the browser's render can disagree; `next start` has no such cache, which would explain why the local check was clean. Confirming it needs a deploy without that setting.
+
+**NOT RUN on the deployed site:** log-in, wishlist, target price and log-out; sign-up confirmation email link (needs the Supabase *URL Configuration* for the public address, set by the student, not checked here); `Secure` cookie flag; rate limits; Lighthouse.
+
 ### 3.1 Automated integration test (`npm run test:integration`)
 
 Since M9 (section 3.0) the test uses a disposable project, a private app and fixed fixture prices. It creates throwaway, already-confirmed users through the Admin API (no emails are sent; random passwords, never printed), runs the checks below, then deletes everything it created and counts leftovers.

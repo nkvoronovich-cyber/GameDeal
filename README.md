@@ -123,4 +123,10 @@ proxy.ts      refreshes the login session on every request, protects pages
 
 ## 9. Release
 
-Deployment to Vercel is planned but not done yet. Instructions (environment variable scopes, Supabase URLs for production, migration order, smoke tests) will be added here before the first public deployment.
+Live: https://game-deal-brown.vercel.app (Vercel, production, deployed from `main`). Checks of the live site: [`TESTING.md` §3.0.13](TESTING.md).
+
+1. **Database first:** apply every migration in `supabase/migrations/` to the Supabase project the site uses (order in §3.2), and check it with [`DATABASE.md`](DATABASE.md).
+2. **Vercel → Settings → Environment Variables (Production):** the variables from §3.1. `SITE_URL` = the public address without a trailing slash (type *Config*); `SUPABASE_SECRET_KEY` as type *Secret*. `SITE_URL` is read during the build (security headers, `robots.txt`), so set it **before** the build that should use it, or redeploy afterwards.
+3. **Supabase → Authentication → URL Configuration:** Site URL = the public address; Redirect URLs: keep `http://localhost:3000/**` and add `https://<your-app>.vercel.app/**`.
+4. **Deploy:** every push to `main` builds a new production deployment.
+5. **Smoke test** on the public address: home page, search, a game page, `/robots.txt`, `/sitemap.xml` and the canonical link (no `localhost`); sign up (the email link must open `/account` on the public address), log in, add to wishlist, set a target price, refresh, log out.
