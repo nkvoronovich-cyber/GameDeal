@@ -383,7 +383,7 @@ Hosted test project, `npm run test:integration`. Parallel requests are separate 
 | I1–I3 two-user policy checks | PASS | PASS |
 | Whole run | 34 passed, 3 failed (M7c, M7d, and H3 because the M7 block first opened Glitch's page; the block now runs after H3) | **44 passed, 0 failed, twice** (with the M6, L1 and M1 checks; cleanup verified: 0 test rows left) |
 
-The "after" column was run on 2026-12-20 after the owner applied `supabase/migrations/20261220140000_wishlist_limit_retry_safe.sql` in the test project (SQL Editor; check query `m7_applied = true`). The live project is not migrated yet (DATABASE.md). **Not done in this task:** two transactions held open side by side on direct database connections (showing the second one waiting on the lock). That needs a direct Postgres connection string for the test project and a Postgres client package, neither of which is set up; the parallel-request rounds above are the evidence instead.
+The "after" column was run on 2026-12-20 after the owner applied `supabase/migrations/20261220140000_wishlist_limit_retry_safe.sql` in the test project (SQL Editor; check query `m7_applied = true`). The live project was migrated the same day (L2, then M7; before/after rights check in DATABASE.md). **Not done in this task:** two transactions held open side by side on direct database connections (showing the second one waiting on the lock). That needs a direct Postgres connection string for the test project and a Postgres client package, neither of which is set up; the parallel-request rounds above are the evidence instead.
 
 Also run: fresh workspace (`npm ci`, no env files) lint, typecheck, 100 unit tests, build: PASS. `npm run test:offline-app`: 15/15.
 

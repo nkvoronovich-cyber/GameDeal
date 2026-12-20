@@ -117,7 +117,26 @@ See "Supabase setup" in `TESTING.md` for the exact dashboard clicks; the databas
 4. Any project: paste `supabase/tests/privileges_report.sql` → Run (read-only) → compare with the table "Effective rights" above.
 5. Table Editor → check that the three tables show **RLS enabled**.
 
-## Applying the L2 migration to the live project (owner step, not done yet)
+## Applying the L2 migration to the live project (done 2026-12-20, together with M7)
+
+**Status:** the owner applied L2 and then M7 to the live project on 2026-12-20 in the SQL Editor (pre-check: 0 covers over 500 characters). Short rights check, run before and after:
+
+```sql
+select
+  has_table_privilege('service_role', 'public.wishlist_items', 'select')            as server_reads_wishlists,
+  has_table_privilege('service_role', 'public.price_snapshots', 'insert')           as server_adds_snapshots,
+  has_table_privilege('authenticated', 'public.wishlist_items', 'insert')           as user_inserts_any_column,
+  has_column_privilege('authenticated', 'public.wishlist_items', 'game_id', 'insert') as user_inserts_game_id,
+  has_column_privilege('authenticated', 'public.wishlist_items', 'user_id', 'insert') as user_sets_owner,
+  (select prosrc like '%wishlist_owner%' from pg_proc where proname = 'enforce_wishlist_limit') as m7_applied;
+```
+
+| | server_reads_wishlists | server_adds_snapshots | user_inserts_any_column | user_inserts_game_id | user_sets_owner | m7_applied |
+|---|---|---|---|---|---|---|
+| Before | true | true | true | true | true | false |
+| After | **false** | true | **false** | true | **false** | **true** |
+
+The steps below are kept as the procedure for any other project.
 
 Verified first in the disposable test project (TESTING.md §3.0.5). The app code works both before and after this migration (it already sends only the four allowed columns), so the order of deploying code and applying SQL does not matter.
 
