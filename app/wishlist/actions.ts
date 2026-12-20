@@ -16,11 +16,16 @@ import { refresh, revalidatePath } from "next/cache";
 import { requireUser } from "@/lib/auth";
 import { getGameDetails } from "@/lib/cheapshark";
 import { createClient } from "@/lib/supabase/server";
-import { gameIdSchema, targetPriceSchema, WISHLIST_LIMIT } from "@/lib/validation";
+import { gameIdSchema, targetPriceSchema, THUMB_MAX_LENGTH, WISHLIST_LIMIT } from "@/lib/validation";
 
 export type WishlistActionState = { ok: boolean; message?: string };
 
 const INVALID_GAME: WishlistActionState = { ok: false, message: "This game could not be found." };
+// CheapShark did not answer: we cannot tell whether the game exists (audit M5).
+const PRICE_SERVICE_DOWN: WishlistActionState = {
+  ok: false,
+  message: "The price service is not responding, so the game was not added. Please try again in a minute.",
+};
 
 function text(formData: FormData, name: string): string {
   const value = formData.get(name);
@@ -41,15 +46,23 @@ export async function addToWishlistAction(
   if (!gameId.success) return INVALID_GAME;
   await requireUser(`/game/${gameId.data}`);
 
-  const game = await getGameDetails(gameId.data).catch(() => null);
-  if (!game) return INVALID_GAME;
+  let game;
+  try {
+    game = await getGameDetails(gameId.data);
+  } catch (error) {
+    console.error("Add to wishlist: game lookup failed", error);
+    return PRICE_SERVICE_DOWN;
+  }
+  if (!game) return INVALID_GAME; // CheapShark says this id does not exist
 
   const supabase = await createClient();
   const { error } = await supabase.from("wishlist_items").insert({
-    // user_id is filled in by the database (default auth.uid()).
+    // Only these four columns may be sent (column-level grant, audit L2):
+    // id, user_id (= auth.uid()) and created_at are always set by the database.
     game_id: gameId.data,
     title: game.info.title.slice(0, 200),
-    thumb: game.info.thumb.startsWith("https://") ? game.info.thumb : null,
+    // A cover that breaks the database rules is dropped, not allowed to fail the add.
+    thumb: game.info.thumb.startsWith("https://") && game.info.thumb.length <= THUMB_MAX_LENGTH ? game.info.thumb : null,
   });
 
   if (error) {

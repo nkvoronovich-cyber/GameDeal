@@ -14,7 +14,7 @@ import GameRow from "@/components/GameRow";
 import ListSkeleton from "@/components/ListSkeleton";
 import SearchForm from "@/components/SearchForm";
 import StateMessage from "@/components/StateMessage";
-import { getGameDetails, getStores, getTopDeals, indexStores, type Deal, type Store } from "@/lib/cheapshark";
+import { getGameDetails, getStoreIndexOrEmpty, getTopDeals, storeNameOf, type Deal, type Store } from "@/lib/cheapshark";
 import { discountPercent } from "@/lib/cheapsharkParse";
 import { getBuyOrWait } from "@/lib/dealLogic";
 import { hasSteamHero, steamHeroUrl } from "@/lib/steamImages";
@@ -117,9 +117,8 @@ async function TopDeals() {
   let deals: Deal[];
   let stores: Record<string, Store>;
   try {
-    const [dealList, storeList] = await Promise.all([getTopDeals(20), getStores()]);
-    deals = dealList;
-    stores = indexStores(storeList);
+    // A failed store list only costs the names (audit M5); failed deals are an error.
+    [deals, stores] = await Promise.all([getTopDeals(20), getStoreIndexOrEmpty()]);
   } catch (error) {
     // Keep the rest of the page (search) usable if CheapShark is down.
     console.error("Failed to load top deals", error);
@@ -159,7 +158,7 @@ async function TopDeals() {
               price={deal.salePrice}
               normalPrice={deal.normalPrice}
               dealRating={deal.dealRating}
-              detail={stores[deal.storeID]?.storeName ?? "Unknown store"}
+              detail={storeNameOf(stores, deal.storeID)}
               status={percentOff !== null ? <span className="text-signal">−{percentOff}%</span> : undefined}
             />
           );

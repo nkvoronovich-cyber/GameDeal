@@ -10,13 +10,16 @@
  * no reason may claim a comparison with the low: unknown is not zero (H1).
  *
  * Prices are compared in whole cents to avoid floating-point surprises
- * (e.g. 2.28 × 1.1 = 2.5080000000000005 in JavaScript).
+ * (e.g. 2.28 × 1.1 = 2.5080000000000005 in JavaScript). The 10 % limit itself
+ * is never rounded: "price ≤ low × 110 / 100" is checked as
+ * "price × 100 ≤ low × 110", which uses whole numbers only. So for a $2.28
+ * low the limit is the exact $2.508, and $2.51 is not BUY (audit task L3).
  */
 
 export type Verdict = "BUY" | "GOOD DEAL" | "WAIT";
 
-/** "Close to the all-time low" = within 10 % of it. */
-export const BUY_MARGIN = 1.1;
+/** "Close to the all-time low" = at most 110 % of it (within 10 %). */
+export const BUY_MARGIN_PERCENT = 110;
 /** CheapShark Deal Rating (0–10) that counts as a good deal. */
 export const GOOD_DEAL_RATING = 8;
 
@@ -52,7 +55,8 @@ export function getBuyOrWait(input: BuyOrWaitInput): BuyOrWaitResult {
 
   const lowKnown = cheapestPriceEver !== null;
 
-  if (lowKnown && toCents(currentBestPrice) <= Math.round(toCents(cheapestPriceEver) * BUY_MARGIN)) {
+  // Both sides are whole numbers, so nothing is rounded before comparing.
+  if (lowKnown && toCents(currentBestPrice) * 100 <= toCents(cheapestPriceEver) * BUY_MARGIN_PERCENT) {
     return {
       verdict: "BUY",
       reason: "The best price now is within 10% of the lowest price ever.",

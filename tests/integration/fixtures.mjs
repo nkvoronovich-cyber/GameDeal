@@ -25,10 +25,14 @@ import { createServer } from "node:http";
  *   offered (it must not change the verdict).
  * - Unknown: every price is blank or not a number, and there is no all-time low.
  * - Freebie: genuinely free (price "0.00"), with an out-of-range rating (11).
+ * - Soldout: CheapShark confirms there are no offers (empty deal list).
+ * - Nohistory: a valid price, but no all-time-low field at all.
+ * Provider failures (audit task M5) use the ids listed under rateLimitedId below.
  */
 export function makeCatalogue(runId) {
   const id = (n) => `8${runId}${n}`;
   const [questId, racerId, glitchId, unknownId, freebieId] = [id(1), id(2), id(4), id(5), id(6)];
+  const [soldoutId, nohistoryId] = [id(8), id("83")];
   const deal = (gameId, storeID, price, retailPrice, savings, suffix = "") => ({
     storeID,
     dealID: `fixture-${gameId}-${storeID}${suffix}`,
@@ -66,6 +70,15 @@ export function makeCatalogue(runId) {
       info: { title: `Fixture Freebie ${runId}`, thumb: "https://example.invalid/freebie.jpg", steamAppID: null },
       cheapestPriceEver: { price: "0.00", date: 1700000000 },
       deals: [deal(freebieId, "1", "0.00", "9.99", "100.000000")],
+    },
+    [soldoutId]: {
+      info: { title: `Fixture Soldout ${runId}`, thumb: "https://example.invalid/soldout.jpg", steamAppID: null },
+      cheapestPriceEver: { price: "5.00", date: 1700000000 },
+      deals: [],
+    },
+    [nohistoryId]: {
+      info: { title: `Fixture Nohistory ${runId}`, thumb: "https://example.invalid/nohistory.jpg", steamAppID: null },
+      deals: [deal(nohistoryId, "7", "6.66", "19.99", "66.683342")],
     },
   };
   const ratings = {
@@ -105,9 +118,27 @@ export function makeCatalogue(runId) {
     glitchId,
     unknownId,
     freebieId,
+    soldoutId,
+    nohistoryId,
     games,
     stores,
     searchCheapest,
+    // Audit task M5 (provider failures), see startFixtureServer:
+    rateLimitedId: id("80"), // /games?id= answers 429
+    serverErrorId: id("81"), // /games?id= answers 503
+    slowId: id("82"), // /games?id= answers after 12 s (the app gives up after 10 s)
+    // 50 generated games for a full wishlist. Sorted, they form two batches of 25:
+    // 9<run>00–24 load (except 07, a malformed record); the batch 9<run>25–49 answers 503.
+    bulkIds: Array.from({ length: 50 }, (_, i) => `9${runId}${String(i).padStart(2, "0")}`),
+    bulkMalformedId: `9${runId}07`,
+    bulkFailingMarker: `9${runId}49`,
+    bulkGame: (bulkId) => ({
+      info: { title: `Bulk ${bulkId.slice(-2)} ${runId}`, thumb: "https://example.invalid/bulk.jpg", steamAppID: null },
+      cheapestPriceEver: { price: "1.00", date: 1700000000 },
+      // Game 03 is confirmed sold out everywhere; the others cost $2.<nn>.
+      deals: bulkId.endsWith("03") ? [] : [{ storeID: "1", dealID: `fixture-${bulkId}-1`, price: `2.${bulkId.slice(-2)}`, retailPrice: "9.99", savings: "70" }],
+    }),
+    bulkSoldoutId: `9${runId}03`,
     /** What the test expects to see, in one place. */
     expected: {
       questBestPrice: 12.34,
@@ -145,6 +176,8 @@ export function makeCatalogue(runId) {
  */
 export async function startFixtureServer(catalogue) {
   const requests = [];
+  // Switches a test can flip before starting an app (audit task M5).
+  const faults = { stores: false };
   const unhandled = []; // paths the app asked for that no fixture answers
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -155,7 +188,9 @@ export async function startFixtureServer(catalogue) {
     };
     const q = url.searchParams;
 
-    if (url.pathname === "/api/1.0/stores") return send(200, catalogue.stores);
+    if (url.pathname === "/api/1.0/stores") {
+      return faults.stores ? send(500, { error: "fixture: stores down" }) : send(200, catalogue.stores);
+    }
 
     if (url.pathname === "/api/1.0/deals") {
       let rows = catalogue.dealRows();
@@ -169,12 +204,23 @@ export async function startFixtureServer(catalogue) {
 
     if (url.pathname === "/api/1.0/games") {
       if (q.get("id")) {
-        const game = catalogue.games[q.get("id")];
+        const gameId = q.get("id");
+        if (gameId === catalogue.rateLimitedId) return send(429, { error: "fixture: too many requests" });
+        if (gameId === catalogue.serverErrorId) return send(503, { error: "fixture: unavailable" });
+        if (gameId === catalogue.slowId) return void setTimeout(() => send(200, catalogue.games[catalogue.questId]), 12_000);
+        if (catalogue.bulkIds.includes(gameId)) return send(200, catalogue.bulkGame(gameId));
+        const game = catalogue.games[gameId];
         return game ? send(200, game) : send(404, []); // like the real API
       }
       if (q.get("ids")) {
+        const ids = q.get("ids").split(",");
+        if (ids.includes(catalogue.bulkFailingMarker)) return send(503, { error: "fixture: batch failed" });
         const found = {};
-        for (const id of q.get("ids").split(",")) if (catalogue.games[id]) found[id] = catalogue.games[id];
+        for (const id of ids) {
+          if (id === catalogue.bulkMalformedId) found[id] = { info: null, deals: "broken" };
+          else if (catalogue.bulkIds.includes(id)) found[id] = catalogue.bulkGame(id);
+          else if (catalogue.games[id]) found[id] = catalogue.games[id];
+        }
         return send(200, found);
       }
       if (q.get("title")) {
@@ -201,6 +247,7 @@ export async function startFixtureServer(catalogue) {
     baseUrl: `http://127.0.0.1:${port}/api/1.0`,
     requests,
     unhandled,
+    faults,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }

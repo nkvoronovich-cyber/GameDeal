@@ -58,6 +58,66 @@ function expect(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+/* ------------------------------------- effective rights (audit L2) --- */
+
+const NO_ROW = "00000000-0000-4000-8000-000000000000"; // no row ever has this id
+
+/**
+ * The requests that ask the database what a role may do, table by table.
+ * None of them can change data: updates and deletes match no row, and every
+ * insert carries a value that breaks a CHECK constraint (game_id "x",
+ * negative price, empty display name). Postgres checks the privilege before
+ * the constraint, so "permission denied" means the role lacks the right, and
+ * a constraint error means the right exists but the row was invalid.
+ */
+const PROBES = {
+  profiles: (c) => ({
+    select: c.from("profiles").select("*").limit(1),
+    insert: c.from("profiles").insert({ id: NO_ROW, display_name: "" }),
+    "update(display_name)": c.from("profiles").update({ display_name: "probe" }).eq("id", NO_ROW),
+    "update(created_at)": c.from("profiles").update({ created_at: new Date().toISOString() }).eq("id", NO_ROW),
+    delete: c.from("profiles").delete().eq("id", NO_ROW),
+  }),
+  wishlist_items: (c) => ({
+    select: c.from("wishlist_items").select("*").limit(1),
+    insert: c.from("wishlist_items").insert({ game_id: "x", title: "probe" }),
+    "insert(id)": c.from("wishlist_items").insert({ id: NO_ROW, game_id: "x", title: "probe" }),
+    "insert(user_id)": c.from("wishlist_items").insert({ user_id: NO_ROW, game_id: "x", title: "probe" }),
+    "insert(created_at)": c.from("wishlist_items").insert({ created_at: "2000-01-01T00:00:00Z", game_id: "x", title: "probe" }),
+    "update(target_price)": c.from("wishlist_items").update({ target_price: 1 }).eq("id", NO_ROW),
+    "update(title)": c.from("wishlist_items").update({ title: "probe" }).eq("id", NO_ROW),
+    delete: c.from("wishlist_items").delete().eq("id", NO_ROW),
+  }),
+  price_snapshots: (c) => ({
+    select: c.from("price_snapshots").select("*").limit(1),
+    insert: c.from("price_snapshots").insert({ game_id: "x", best_price: -1, store_id: "x" }),
+    update: c.from("price_snapshots").update({ best_price: 0 }).eq("id", -1),
+    delete: c.from("price_snapshots").delete().eq("id", -1),
+  }),
+};
+
+/**
+ * Runs every probe for one client and returns "table: right, right" lines.
+ * A probe whose answer is neither "permission denied" nor success / a
+ * constraint error (class 23) is reported as "?code" so it fails the check.
+ */
+async function capabilities(client) {
+  const lines = [];
+  for (const [table, probes] of Object.entries(PROBES)) {
+    const rights = [];
+    for (const [right, request] of Object.entries(probes(client))) {
+      const { error } = await request;
+      if (!error || error.code?.startsWith("23")) rights.push(right);
+      else if (error.code === "42501" && /permission denied/i.test(error.message)) continue;
+      // The right exists, but the row policy stopped this particular row.
+      else if (error.code === "42501" && /row-level security/i.test(error.message)) rights.push(`${right} (RLS-limited)`);
+      else rights.push(`?${error.code ?? error.message}:${right}`);
+    }
+    lines.push(`${table}: ${rights.join(", ") || "-"}`);
+  }
+  return lines;
+}
+
 function refuse(reason) {
   console.error(`REFUSED before any write: ${reason}`);
   process.exit(2);
@@ -80,6 +140,12 @@ const visible = (html) => html.replace(/<script[\s\S]*?<\/script>/g, "").replace
 const count = (text, needle) => text.split(needle).length - 1;
 /** Every whole word "Free" with a little context (so "Freebie" does not count). */
 const freeWords = (text) => [...text.matchAll(/.{0,30}\bFree\b.{0,10}/g)].map((m) => m[0].replace(/\s+/g, " "));
+/** The "Prices checked" time a game page shows (when CheapShark reported the prices). */
+const observedAtOf = (html) => html.match(/data-observed-at="([^"]+)"/)?.[1] ?? null;
+/** Undo React's escaping of attribute values (value="{&quot;id&quot;:…}"). */
+const unescapeAttr = (s) => s.replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+/** The page's <title> text. */
+const titleOf = (html) => html.match(/<title>([^<]*)<\/title>/)?.[1] ?? "";
 /** The verdict word on a game page, or null when no verdict is shown. */
 const verdictOf = (html) => visible(html).match(/our advice is <\/span><span[^>]*>([A-Z ]+)<\/span>/)?.[1] ?? null;
 
@@ -177,6 +243,30 @@ async function runOffline() {
       expect(!page.includes("11.0"), "rating 11 displayed");
     });
 
+    // ---- M5: provider failures vs. genuinely missing data ----
+    await check("O13", "429, 503 and timeout: retry page, not 'Game not found' (title or body)", async () => {
+      const results = [];
+      for (const [label, gameId] of [["429", catalogue.rateLimitedId], ["503", catalogue.serverErrorId], ["timeout", catalogue.slowId]]) {
+        const page = await getPage(`/game/${gameId}`);
+        const shown = visible(page.body);
+        expect(shown.includes("Prices could not be loaded") && shown.includes("Try again"), `${label}: no retry page (HTTP ${page.status})`);
+        expect(!/not found/i.test(titleOf(page.body)), `${label}: title says "${titleOf(page.body)}"`);
+        expect(!shown.includes("We couldn"), `${label}: shows the not-found text`);
+        results.push(`${label} → HTTP ${page.status}, title "${titleOf(page.body)}"`);
+      }
+      return results.join("; ");
+    });
+    await check("O14", "confirmed empty offers say 'no store is selling'; missing history keeps the price", async () => {
+      const soldout = visible((await getPage(`/game/${catalogue.soldoutId}`)).body);
+      expect(soldout.includes("No store is selling this game right now."), "Soldout: no 'No store is selling' state");
+      expect(!soldout.includes("Price unavailable"), "Soldout: says 'Price unavailable' although the list is confirmed empty");
+      const nohistory = await getPage(`/game/${catalogue.nohistoryId}`);
+      const shown = visible(nohistory.body);
+      expect(nohistory.status === 200 && shown.includes("$6.66"), `Nohistory: price $6.66 missing (HTTP ${nohistory.status})`);
+      expect(shown.includes("No price history from CheapShark"), "Nohistory: the unknown low is not shown as unknown");
+      return "Soldout: no-offers state; Nohistory: $6.66 with unknown low";
+    });
+
     await check("O6", "every request the app made was answered by an implemented fixture", async () => {
       expect(fixtures.requests.length > 0, "no requests");
       expect(fixtures.unhandled.length === 0, `unanswered: ${fixtures.unhandled.join(", ")}`);
@@ -187,6 +277,41 @@ async function runOffline() {
     record("SETUP", "offline app check", false, error instanceof Error ? error.message : String(error));
   } finally {
     app?.stop();
+  }
+
+  // H2: a failed snapshot insert must leave the game page usable. Start a second
+  // app whose database address is a closed local port, so every write fails.
+  // M5: in this app the store list fails too (a fresh app has no cached copy).
+  let broken;
+  fixtures.faults.stores = true;
+  try {
+    const closed = "http://127.0.0.1:9"; // port 9 ("discard"): nothing listens on Windows/Linux by default
+    broken = await startApp({
+      supabase: { url: closed, publishableKey: "sb_publishable_unreachable", secretKey: "sb_secret_unreachable" },
+      cheapSharkBase: fixtures.baseUrl,
+    });
+    const getBroken = pageFetcher(broken.url);
+    await check("O12", "database unreachable: the game page still works; the failed snapshot is only logged", async () => {
+      const page = await getBroken(`/game/${catalogue.questId}`);
+      expect(page.status === 200 && visible(page.body).includes("$12.34"), `status ${page.status}`);
+      const logged = await waitFor(async () => broken.output().includes("Could not record price snapshot"), { timeoutMs: 20_000 });
+      expect(logged, "no 'Could not record price snapshot' log line (was the insert attempted?)");
+      return "page 200 with prices; insert failure logged";
+    });
+    await check("O15", "store list down: game page keeps every offer with a fallback store name; home board keeps its deals", async () => {
+      const page = await getBroken(`/game/${catalogue.questId}`);
+      const shown = visible(page.body);
+      expect(page.status === 200 && shown.includes("$12.34") && shown.includes("$15.00"), `offers missing (HTTP ${page.status})`);
+      expect(shown.includes("Store #1") && shown.includes("Store #7"), "no fallback store names");
+      const home = visible((await getBroken("/")).body);
+      expect(home.includes(catalogue.expected.questTitle) && !home.includes("Could not load deals"), "home board lost its deals");
+      expect(fixtures.requests.some((r) => r.startsWith("/api/1.0/stores")), "the app never asked for the store list");
+      return "offers shown as Store #1 / Store #7; board intact";
+    });
+  } catch (error) {
+    record("SETUP", "app with unreachable database", false, error instanceof Error ? error.message : String(error));
+  } finally {
+    broken?.stop();
     await fixtures.close();
   }
 }
@@ -244,7 +369,9 @@ async function runIntegration() {
   const { questId, racerId, glitchId, unknownId, freebieId, expected } = catalogue;
   const plantedId = `8${runId}9`; // used only in refused inserts
   const deniedSnapshotId = `8${runId}3`;
-  const ledger = { userIds: [], gameIds: [questId, racerId, glitchId, unknownId, freebieId, plantedId, deniedSnapshotId] };
+  const dayTestId = `8${runId}7`; // only used by H5 (direct writes with fixed dates)
+  const coverTestId = `8${runId}84`; // only used by L2b (a refused insert)
+  const ledger = { userIds: [], gameIds: [questId, racerId, glitchId, unknownId, freebieId, plantedId, deniedSnapshotId, dayTestId, coverTestId] };
   const fixtures = await startFixtureServer(catalogue);
   let app;
 
@@ -328,7 +455,8 @@ async function runIntegration() {
       expect(data[0].display_name === "Integration A", `display_name = ${data[0].display_name}`);
     });
 
-    await check("W1", "A adds five fixture games with fixed targets; user_id is filled by the database", async () => {
+    await check("W1", "A adds five fixture games with fixed targets; id, user_id and created_at are filled by the database", async () => {
+      const sentAt = Date.now();
       const { data, error } = await sa.client
         .from("wishlist_items")
         .insert([
@@ -338,9 +466,13 @@ async function runIntegration() {
           { game_id: unknownId, title: expected.unknownTitle, target_price: 100 }, // no valid price → never reached (H1)
           { game_id: freebieId, title: expected.freebieTitle, target_price: 0 }, // genuinely free → zero target reached (H1)
         ])
-        .select("user_id");
+        .select("id, user_id, created_at");
       expect(!error, error?.message);
       expect(data.length === 5 && data.every((row) => row.user_id === a.id), "user_id is not A");
+      expect(data.every((row) => /^[0-9a-f-]{36}$/.test(row.id)), "a row has no database id");
+      // Database time vs this machine's clock: allow 5 minutes of clock difference.
+      const offsets = data.map((row) => Math.abs(Date.parse(row.created_at) - sentAt));
+      expect(offsets.every((ms) => ms < 5 * 60_000), `created_at is ${Math.max(...offsets)} ms away from now`);
     });
 
     await check("W2", "adding the same game twice is refused (unique)", async () => {
@@ -403,6 +535,47 @@ async function runIntegration() {
       await sb.client.from("wishlist_items").delete().eq("user_id", b.id);
     });
 
+    // ------------------------------------- effective rights (audit L2) ---
+    // What each API role can really do in this project, asked of the database
+    // itself (see PROBES). "(test only)" rights come from
+    // supabase/tests/disposable_setup.sql and do not exist in the live schema.
+    await check("L2a", "effective rights: anonymous, logged-in and server roles can do only what the app needs", async () => {
+      const want = {
+        anon: ["profiles: -", "wishlist_items: -", "price_snapshots: select"],
+        authenticated: [
+          "profiles: select, update(display_name)",
+          "wishlist_items: select, insert, update(target_price), delete",
+          "price_snapshots: select",
+        ],
+        service_role: [
+          "profiles: select", // (test only)
+          "wishlist_items: select", // (test only)
+          "price_snapshots: select, insert, delete", // delete: (test only)
+        ],
+      };
+      const got = {
+        anon: await capabilities(anon),
+        authenticated: await capabilities(sb.client),
+        service_role: await capabilities(admin),
+      };
+      for (const [role, lines] of Object.entries(got)) console.log(`        ${role.padEnd(13)} ${lines.join(" | ")}`);
+      for (const role of Object.keys(want)) {
+        const wrong = got[role].filter((line, i) => line !== want[role][i]);
+        expect(wrong.length === 0, `${role}: ${wrong.join(" | ")}`);
+      }
+      expect((await snapshotRows("x")).length === 0, "a probe left a row");
+    });
+
+    await check("L2b", "a cover URL over 500 characters is refused (client data is untrusted)", async () => {
+      const long = await sb.client
+        .from("wishlist_items")
+        .insert({ game_id: coverTestId, title: "Long cover", thumb: `https://example.com/${"a".repeat(600)}` });
+      // If it was wrongly accepted, remove it at once so later checks (I5) see B's empty list.
+      const removed = await sb.client.from("wishlist_items").delete().eq("game_id", coverTestId).select("id");
+      expect(long.error?.code === "23514", `600-character cover: ${long.error?.code ?? "accepted"}`);
+      expect(removed.data.length === 0, `${removed.data.length} row(s) had been saved`);
+    });
+
     // ------------------------------------------------- app (HTTP) ---
     await check("P1", "logged out: /account and /wishlist redirect to /login", async () => {
       const acc = await getPage("/account");
@@ -418,12 +591,15 @@ async function runIntegration() {
       expect(page.body.includes("Integration A"), "display name not on the page");
     });
 
+    let observedShown = null; // set by H1, compared by H4
     // Snapshot test BEFORE any other visit to the game page: known initial state.
     await check("H1", "first view of a game page stores exactly one observation: fixed price, store, UTC day", async () => {
       expect((await snapshotRows(questId)).length === 0, "precondition: a snapshot for this run's game already exists");
       const dayBefore = utcDay();
       const page = await getPage(`/game/${questId}`);
       expect(page.status === 200 && page.body.includes("$12.34"), `game page: status ${page.status}`);
+      observedShown = observedAtOf(page.body);
+      expect(observedShown, "the page shows no 'Prices checked' time");
       const rows = await waitFor(async () => {
         const found = await snapshotRows(questId);
         return found.length > 0 ? found : null;
@@ -435,7 +611,9 @@ async function runIntegration() {
       expect(Number(rows[0].best_price) === expected.questBestPrice, `best_price ${rows[0].best_price}, expected ${expected.questBestPrice}`);
       expect(rows[0].store_id === expected.questBestStore, `store_id ${rows[0].store_id}, expected ${expected.questBestStore}`);
       expect(rows[0].captured_on === dayBefore, `captured_on ${rows[0].captured_on}, expected ${dayBefore}`);
-      return `best_price ${rows[0].best_price}, store ${rows[0].store_id}, day ${rows[0].captured_on}`;
+      // H2: dated by the observation shown on the page, not by the later write.
+      expect(new Date(rows[0].captured_at).getTime() === new Date(observedShown).getTime(), `captured_at ${rows[0].captured_at} ≠ observed ${observedShown}`);
+      return `best_price ${rows[0].best_price}, store ${rows[0].store_id}, day ${rows[0].captured_on}, captured_at = observed time`;
     });
     const firstSnapshot = (await snapshotRows(questId))[0];
 
@@ -466,6 +644,89 @@ async function runIntegration() {
       expect(page.body.includes("Your wishlist is empty"), "empty state missing");
     });
 
+    // ------------------------------------- M5: partial failures -------
+    const c = await createTestUser("c");
+    const sc = browserLikeClient();
+    await sc.client.auth.signInWithPassword({ email: c.email, password: c.password });
+    const rowsOfC = async () => (await sc.client.from("wishlist_items").select("game_id")).data ?? [];
+
+    /**
+     * Press "Add to wishlist" on Quest's page like a browser WITHOUT JavaScript:
+     * post the form's own hidden fields back, with gameId replaced. The answer
+     * is the page re-rendered with the action's result message.
+     */
+    async function submitAdd(gameId) {
+      const page = await getPage(`/game/${questId}`, sc.cookieHeader());
+      const form = (page.body.match(/<form[^>]*>[\s\S]*?<\/form>/g) ?? []).find((html) => html.includes('name="gameId"'));
+      if (!form) throw new Error("no add form on the game page");
+      const body = new FormData();
+      for (const input of form.match(/<input[^>]*>/g) ?? []) {
+        const name = input.match(/name="([^"]*)"/)?.[1];
+        if (!name) continue;
+        body.append(name, name === "gameId" ? gameId : unescapeAttr(input.match(/value="([^"]*)"/)?.[1] ?? ""));
+      }
+      const response = await fetch(`${app.url}/game/${questId}`, {
+        method: "POST",
+        body,
+        redirect: "manual",
+        headers: { cookie: sc.cookieHeader(), origin: app.url },
+      });
+      return { status: response.status, shown: visible(await response.text()) };
+    }
+
+    await check("M1", "add form without JavaScript works (control): a real game is added", async () => {
+      const result = await submitAdd(racerId);
+      const rows = await rowsOfC();
+      expect(rows.some((row) => row.game_id === racerId), `Racer was not added (HTTP ${result.status})`);
+      await sc.client.from("wishlist_items").delete().eq("game_id", racerId);
+      expect((await rowsOfC()).length === 0, "could not reset C's wishlist");
+      return `HTTP ${result.status}, row added, then removed again`;
+    });
+
+    await check("M2", "add while CheapShark answers 429: 'try again' message, not 'could not be found'; nothing saved", async () => {
+      const result = await submitAdd(catalogue.rateLimitedId);
+      expect(result.shown.includes("The price service is not responding"), `no retry message (HTTP ${result.status})`);
+      expect(!result.shown.includes("could not be found"), "says the game could not be found");
+      expect((await rowsOfC()).length === 0, "a row was saved");
+      return `HTTP ${result.status}, retry message shown`;
+    });
+
+    await check("M3", "add for a game CheapShark does not know: 'could not be found'; nothing saved", async () => {
+      const result = await submitAdd(`8${runId}99`);
+      expect(result.shown.includes("This game could not be found."), `no not-found message (HTTP ${result.status})`);
+      expect((await rowsOfC()).length === 0, "a row was saved");
+      return `HTTP ${result.status}`;
+    });
+
+    await check("M4", "50-game wishlist: one failed batch of 25 and one malformed record cost only their own prices", async () => {
+      const { error } = await sc.client
+        .from("wishlist_items")
+        .insert(catalogue.bulkIds.map((id) => ({ game_id: id, title: catalogue.bulkGame(id).info.title })));
+      expect(!error, error?.message);
+      const page = await getPage("/wishlist", sc.cookieHeader());
+      expect(page.status === 200, `status ${page.status}`);
+      const shown = visible(page.body);
+      // Wishlist cards only (<li …>, not <link>; header links are <li> too).
+      const items = shown.split(/<li[\s>]/).slice(1).filter((html) => /Bulk \d\d /.test(html));
+      expect(items.length === 50, `${items.length} of 50 games listed`);
+      const itemOf = (id) => items.find((html) => html.includes(catalogue.bulkGame(id).info.title)) ?? "";
+      let priced = 0;
+      catalogue.bulkIds.forEach((id, i) => {
+        const item = itemOf(id);
+        const nn = id.slice(-2);
+        if (i >= 25) expect(item.includes("Price unavailable") && !item.includes("Not on sale"), `${nn} (failed batch) does not say 'Price unavailable'`);
+        else if (id === catalogue.bulkSoldoutId) expect(item.includes("Not on sale anywhere right now"), `${nn} (confirmed empty) does not say 'Not on sale'`);
+        else if (id === catalogue.bulkMalformedId) expect(item.includes("Price unavailable"), `${nn} (malformed) does not say 'Price unavailable'`);
+        else {
+          expect(item.includes(`Now $2.${nn} at Fixture Store One`), `${nn} lost its price`);
+          priced++;
+        }
+      });
+      expect(shown.includes("50 of 50 games"), "count line missing");
+      expect(shown.includes("25 of 50 current prices could not be loaded."), "partial-failure notice missing");
+      return `50 listed; ${priced} priced, 1 confirmed sold out, 1 malformed + 25 in the failed batch say 'Price unavailable'`;
+    });
+
     await check("W3", "game page shows the wishlist state for the logged-in user", async () => {
       const forA = await getPage(`/game/${questId}`, sa.cookieHeader());
       const forB = await getPage(`/game/${questId}`, sb.cookieHeader());
@@ -480,6 +741,47 @@ async function runIntegration() {
       const rows = await snapshotRows(questId);
       expect(rows.length === 1, `${rows.length} rows`);
       expect(rows[0].captured_at === firstSnapshot?.captured_at, "the first observation was replaced");
+    });
+
+    await check("H4", "a cache hit keeps the original observation time (page and stored row agree)", async () => {
+      const again = observedAtOf((await getPage(`/game/${questId}`)).body);
+      expect(again === observedShown, `second view shows ${again}, first showed ${observedShown}`);
+      const rows = await snapshotRows(questId);
+      expect(rows.length === 1 && new Date(rows[0].captured_at).getTime() === new Date(again).getTime(), "stored time changed");
+      return `both views: ${again}`;
+    });
+
+    await check("H5", "database days follow the observation time; racing writes leave one unchanged winner", async () => {
+      // Fixed past timestamps (controlled time), written exactly as the app writes them.
+      const write = (captured_at, best_price) =>
+        admin.from("price_snapshots").upsert(
+          { game_id: dayTestId, best_price, store_id: "1", captured_at },
+          { onConflict: "game_id,captured_on", ignoreDuplicates: true },
+        );
+      const byDay = async () => Object.fromEntries((await snapshotRows(dayTestId)).map((r) => [r.captured_on, r]));
+
+      expect((await write("2026-01-10T23:59:00.000Z", 5)).error === null, "first write failed");
+      // The same 23:59 observation written again later (a delayed or repeated write).
+      expect((await write("2026-01-10T23:59:00.000Z", 5)).error === null, "repeat write failed");
+      let days = await byDay();
+      expect(Object.keys(days).join() === "2026-01-10", `days after the 23:59 observation: ${Object.keys(days)}`);
+
+      expect((await write("2026-01-11T00:02:00.000Z", 4)).error === null, "00:02 write failed");
+      days = await byDay();
+      expect(days["2026-01-11"] && Number(days["2026-01-11"].best_price) === 4, "the fresh 00:02 observation did not get its own day");
+
+      // Two writes for the same game and day at the same moment.
+      const [a1, a2] = await Promise.all([write("2026-01-12T08:00:00.000Z", 3), write("2026-01-12T08:01:00.000Z", 2)]);
+      expect(!a1.error && !a2.error, "a racing write errored");
+      const winner = (await byDay())["2026-01-12"];
+      const pair = `${Number(winner.best_price)}@${new Date(winner.captured_at).toISOString()}`;
+      expect(pair === "3@2026-01-12T08:00:00.000Z" || pair === "2@2026-01-12T08:01:00.000Z", `winner is a mix of both writes: ${pair}`);
+      // A later write for that day changes nothing.
+      await write("2026-01-12T20:00:00.000Z", 1);
+      const after = (await byDay())["2026-01-12"];
+      expect(after.captured_at === winner.captured_at && after.best_price === winner.best_price, "the winning row was changed");
+      expect((await snapshotRows(dayTestId)).length === 3, "expected exactly 3 rows (Jan 10, 11, 12)");
+      return `Jan 10 ← 23:59; Jan 11 ← 00:02; Jan 12 winner ${pair}, unchanged by a later write`;
     });
 
     await check("H3", "H1 edge cases: Glitch records $4.99 at store 1; Unknown records nothing; Freebie records a real $0", async () => {

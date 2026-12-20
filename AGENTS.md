@@ -57,5 +57,6 @@ middleware.ts   session refresh + protected routes
 ## Workflow
 - One feature per task. When done, stop and report: files changed, how to test, and a suggested commit message (e.g. `feat: wishlist add/remove`).
 - Before reporting: run `npm run lint` and `npm run build`, and list what to test manually.
+- When reporting, list every **new (untracked) file** the commit must include. A commit of only the changed files can miss a new module and break a fresh clone.
 - Short comment at the top of each non-trivial file explaining what it does and why — the student will use these to write the report.
 - When you make a design decision, add one line to `DECISIONS.md` (decision + reason). This feeds the report's "selection of techniques" section.

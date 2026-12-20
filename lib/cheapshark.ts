@@ -25,12 +25,21 @@ import {
   normalizeSearchResults,
   ratingsByDealId,
   type Deal,
-  type GameDetails,
+  type ParsedGameDetails,
   type SearchResult,
 } from "./cheapsharkParse";
 import { gameIdSchema, pageSizeSchema, searchQuerySchema } from "./validation";
 
-export type { Deal, GameDetails, GameOffer, SearchResult } from "./cheapsharkParse";
+export type { Deal, GameOffer, SearchResult } from "./cheapsharkParse";
+
+/**
+ * A game as the app uses it: parsed data plus WHEN it was observed.
+ * `observedAt` is stamped inside the cached function the moment a fresh,
+ * successful answer arrives, so it is stored with the cached result: every
+ * cache hit returns the original time, and a failed refresh (which throws)
+ * never produces a newer one. Price snapshots are dated by it (audit task H2).
+ */
+export type GameDetails = ParsedGameDetails & { observedAt: string };
 
 const API_BASE = apiBase();
 const SITE_BASE = "https://www.cheapshark.com";
@@ -145,22 +154,41 @@ export async function getGameDetails(id: string): Promise<GameDetails | null> {
   const game = normalizeGame(data);
   // A 200 answer we cannot read is a provider problem, not a missing game.
   if (!game) throw new Error("CheapShark /games returned a game record without a usable title");
-  return game;
+  return { ...game, observedAt: new Date().toISOString() };
 }
+
+/**
+ * Result of a batch lookup. A game id can end up in one of three places:
+ * - `games`: CheapShark answered and the record was usable;
+ * - `failedIds`: its batch request failed (timeout, 429, 5xx), so we know nothing;
+ * - neither: CheapShark answered but had no usable record for it (unknown id
+ *   or a malformed record). Both of the last two mean "price unavailable".
+ */
+export type GamesLookup = { games: Record<string, GameDetails>; failedIds: string[] };
 
 /**
  * Current prices for many games at once (used by the wishlist page).
  * CheapShark accepts up to 25 ids per request, so a 50-game wishlist needs
- * only 2 requests instead of 50. Unknown ids are simply missing from the
- * result. Each chunk of ids is cached separately.
+ * only 2 requests instead of 50. Each chunk is cached separately and can fail
+ * on its own (audit task M5): `Promise.allSettled` keeps the chunks that
+ * worked instead of throwing everything away because one request failed.
  */
-export async function getGamesByIds(ids: string[]): Promise<Record<string, GameDetails>> {
+export async function getGamesByIds(ids: string[]): Promise<GamesLookup> {
   const validIds = [...new Set(ids.map((id) => gameIdSchema.parse(id)))].sort();
   const chunks: string[][] = [];
   for (let i = 0; i < validIds.length; i += 25) chunks.push(validIds.slice(i, i + 25));
 
-  const results = await Promise.all(chunks.map((chunk) => getGamesChunk(chunk.join(","))));
-  return Object.assign({}, ...results);
+  const results = await Promise.allSettled(chunks.map((chunk) => getGamesChunk(chunk.join(","))));
+  const lookup: GamesLookup = { games: {}, failedIds: [] };
+  results.forEach((result, index) => {
+    if (result.status === "fulfilled") {
+      Object.assign(lookup.games, result.value);
+    } else {
+      console.error(`Price batch ${index + 1} of ${chunks.length} failed`, result.reason);
+      lookup.failedIds.push(...chunks[index]);
+    }
+  });
+  return lookup;
 }
 
 async function getGamesChunk(idList: string): Promise<Record<string, GameDetails>> {
@@ -168,7 +196,10 @@ async function getGamesChunk(idList: string): Promise<Record<string, GameDetails
   cacheLife({ revalidate: 600, expire: 3600 });
 
   const games = await requestCheapShark("/games", { ids: idList }, normalizeGameMap);
-  return games ?? {}; // offers already sorted cheapest first by normalizeGame
+  const observedAt = new Date().toISOString(); // one answer, one observation time
+  const stamped: Record<string, GameDetails> = {};
+  for (const [id, game] of Object.entries(games ?? {})) stamped[id] = { ...game, observedAt };
+  return stamped; // offers already sorted cheapest first by normalizeGame
 }
 
 /**
@@ -210,6 +241,27 @@ export async function getStores(): Promise<Store[]> {
 /** Turn the store list into a lookup table: storeID → Store. */
 export function indexStores(stores: Store[]): Record<string, Store> {
   return Object.fromEntries(stores.map((store) => [store.storeID, store]));
+}
+
+/**
+ * Display name of a store. If the store list could not be loaded (or does
+ * not know this id) the offer is still shown, under its number (audit M5).
+ */
+export function storeNameOf(stores: Record<string, Store>, storeID: string): string {
+  return stores[storeID]?.storeName ?? `Store #${storeID}`;
+}
+
+/**
+ * The store list as a lookup table, or an empty table if it cannot be
+ * loaded. Store names are decoration: prices must not disappear with them.
+ */
+export async function getStoreIndexOrEmpty(): Promise<Record<string, Store>> {
+  try {
+    return indexStores(await getStores());
+  } catch (error) {
+    console.error("Could not load the store list; showing store numbers instead", error);
+    return {};
+  }
 }
 
 /** Absolute URL of a store's logo (CheapShark returns a relative path). */

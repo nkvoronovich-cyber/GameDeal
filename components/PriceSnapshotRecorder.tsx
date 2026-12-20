@@ -13,10 +13,11 @@
 import { after, connection } from "next/server";
 import { recordPriceSnapshot } from "@/lib/priceHistory";
 
-type Props = { gameId: string; bestPrice: number; storeId: string };
+type Props = { gameId: string; bestPrice: number; storeId: string; observedAt: string };
 
-export default async function PriceSnapshotRecorder({ gameId, bestPrice, storeId }: Props) {
+export default async function PriceSnapshotRecorder({ gameId, bestPrice, storeId, observedAt }: Props) {
   await connection();
-  after(() => recordPriceSnapshot({ gameId, bestPrice, storeId }));
+  // observedAt travels with the price, so the later write keeps the real time (H2).
+  after(() => recordPriceSnapshot({ gameId, bestPrice, storeId, observedAt }));
   return null;
 }

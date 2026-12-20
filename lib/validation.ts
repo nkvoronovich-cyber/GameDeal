@@ -72,6 +72,9 @@ export const logInSchema = z.object({
 /** Must match the trigger in supabase/migrations/…_create_wishlist_items.sql. */
 export const WISHLIST_LIMIT = 50;
 
+/** Must match the check in supabase/migrations/…_narrow_privileges.sql (audit L2). */
+export const THUMB_MAX_LENGTH = 500;
+
 /**
  * Target price typed by the user. Empty means "no target".
  * Accepts "12.5", "12.50" and the European "12,50"; at most 2 decimals and

@@ -26,13 +26,22 @@ describe("getBuyOrWait", () => {
     assert.equal(result.verdict, "BUY");
   });
 
-  it("BUY exactly at the 10% limit (floating point safe: 2.28 × 1.1 = 2.508…)", () => {
-    assert.equal(getBuyOrWait({ currentBestPrice: 2.51, cheapestPriceEver: 2.28, dealRating: null }).verdict, "BUY");
-    assert.equal(getBuyOrWait({ currentBestPrice: 11.0, cheapestPriceEver: 10.0, dealRating: null }).verdict, "BUY");
+  // The spec's rule is strict: price ≤ low × 1.10, with no rounding of the
+  // limit. For a $2.28 low the limit is $2.508, so $2.50 passes and $2.51
+  // does not, even though $2.508 would round to $2.51 (L3).
+  it("$2.28 low: $2.50 is BUY, $2.51 is not (the $2.508 limit is not rounded up) (L3)", () => {
+    assert.equal(getBuyOrWait({ currentBestPrice: 2.5, cheapestPriceEver: 2.28, dealRating: null }).verdict, "BUY");
+    assert.equal(getBuyOrWait({ currentBestPrice: 2.51, cheapestPriceEver: 2.28, dealRating: null }).verdict, "WAIT");
   });
 
-  it("not BUY one cent above the limit", () => {
-    assert.notEqual(getBuyOrWait({ currentBestPrice: 11.01, cheapestPriceEver: 10.0, dealRating: null }).verdict, "BUY");
+  it("$10 low: exactly $11 is BUY, $11.01 is not (floating point safe: 10 × 1.1 = 11.000000000000002) (L3)", () => {
+    assert.equal(getBuyOrWait({ currentBestPrice: 11.0, cheapestPriceEver: 10.0, dealRating: null }).verdict, "BUY");
+    assert.equal(getBuyOrWait({ currentBestPrice: 11.01, cheapestPriceEver: 10.0, dealRating: null }).verdict, "WAIT");
+  });
+
+  it("one cent above the limit with a high rating falls through to GOOD DEAL, not BUY (L3)", () => {
+    const result = getBuyOrWait({ currentBestPrice: 2.51, cheapestPriceEver: 2.28, dealRating: 9 });
+    assert.equal(result.verdict, "GOOD DEAL");
   });
 
   it("GOOD DEAL when not near the low but Deal Rating ≥ 8 (Witcher 3: 19.99 vs 7.09, rating 9.3)", () => {

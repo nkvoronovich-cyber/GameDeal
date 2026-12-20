@@ -18,3 +18,11 @@ export function formatDate(unixSeconds: number): string {
     timeZone: "UTC",
   });
 }
+
+/** ISO timestamp → "20 Dec 2026, 14:05 UTC". Fixed locale + UTC, like formatDate. */
+export function formatTimeUtc(iso: string): string {
+  const date = new Date(iso);
+  const day = date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  const time = date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC" });
+  return `${day}, ${time} UTC`;
+}

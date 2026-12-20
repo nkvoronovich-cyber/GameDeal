@@ -20,7 +20,10 @@ const initial: WishlistActionState = { ok: true };
 export default function WishlistToggle({ gameId, onWishlist }: { gameId: string; onWishlist: boolean }) {
   const [addState, addAction, adding] = useActionState(addToWishlistAction, initial);
   const [removeState, removeAction, removing] = useActionState(removeFromWishlistAction, initial);
-  const state = onWishlist ? addState : removeState; // message of the action that just ran
+  // The message belongs to the form on screen: while the game is not on the
+  // list that is the "add" form, so a failed add (still not on the list) shows
+  // its error and the user can press the button again.
+  const state = onWishlist ? removeState : addState;
   const pending = adding || removing;
 
   return (

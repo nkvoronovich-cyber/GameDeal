@@ -10,6 +10,8 @@
  * - CheapShark current prices for all items, fetched in batches of 25 ids
  *   (lib/cheapshark.ts getGamesByIds) and cached for 10 minutes.
  * If CheapShark fails, the list still shows; only the prices say "unavailable".
+ * Each batch of 25 succeeds or fails on its own, so one failed request costs
+ * only its own prices, and a failed store list only the store names (audit M5).
  * A game whose price is missing or invalid also says "unavailable": an unknown
  * price is never treated as $0, so it can never "reach" a target (audit H1).
  */
@@ -22,7 +24,7 @@ import StateMessage from "@/components/StateMessage";
 import RemoveButton from "@/components/wishlist/RemoveButton";
 import TargetPriceForm from "@/components/wishlist/TargetPriceForm";
 import { requireUser } from "@/lib/auth";
-import { getGamesByIds, getStores, indexStores, type GameDetails, type Store } from "@/lib/cheapshark";
+import { getGamesByIds, getStoreIndexOrEmpty, storeNameOf, type GameDetails, type GamesLookup, type Store } from "@/lib/cheapshark";
 import { isTargetReached } from "@/lib/dealLogic";
 import { formatPrice } from "@/lib/format";
 import { createClient } from "@/lib/supabase/server";
@@ -81,22 +83,21 @@ async function WishlistItems() {
   }
 
   // Prices are "nice to have": a CheapShark failure must not hide the list.
-  let prices: Record<string, GameDetails> | null = null;
-  let stores: Record<string, Store> = {};
-  try {
-    const [games, storeList] = await Promise.all([getGamesByIds(items.map((item) => item.game_id)), getStores()]);
-    prices = games;
-    stores = indexStores(storeList);
-  } catch (priceError) {
-    console.error("Could not load wishlist prices", priceError);
-  }
+  const ids = items.map((item) => item.game_id);
+  const [lookup, stores] = await Promise.all([
+    getGamesByIds(ids).catch((priceError): GamesLookup => {
+      console.error("Could not load wishlist prices", priceError);
+      return { games: {}, failedIds: ids };
+    }),
+    getStoreIndexOrEmpty(),
+  ]);
+  const prices = lookup.games;
+  const failedCount = items.filter((item) => lookup.failedIds.includes(item.game_id)).length;
 
-  const reachedCount = prices
-    ? items.filter((item) => {
-        const best = prices[item.game_id]?.offers[0];
-        return best && item.target_price !== null && isTargetReached(best.price, item.target_price);
-      }).length
-    : 0;
+  const reachedCount = items.filter((item) => {
+    const best = prices[item.game_id]?.offers[0];
+    return best && item.target_price !== null && isTargetReached(best.price, item.target_price);
+  }).length;
 
   return (
     <div className="flex flex-col gap-4">
@@ -104,8 +105,15 @@ async function WishlistItems() {
         {items.length} of {WISHLIST_LIMIT} games
         {reachedCount > 0 && ` · ${reachedCount} reached your target price`}
       </p>
-      {!prices && (
-        <StateMessage kind="error" title="Current prices are unavailable right now.">
+      {failedCount > 0 && (
+        <StateMessage
+          kind="error"
+          title={
+            failedCount === items.length
+              ? "Current prices are unavailable right now."
+              : `${failedCount} of ${items.length} current prices could not be loaded.`
+          }
+        >
           Your wishlist is safe; prices will be back when the price service responds.
         </StateMessage>
       )}
@@ -114,8 +122,7 @@ async function WishlistItems() {
           <WishlistCard
             key={item.id}
             item={item}
-            game={prices?.[item.game_id]}
-            pricesLoaded={prices !== null}
+            game={prices[item.game_id]}
             stores={stores}
           />
         ))}
@@ -127,12 +134,10 @@ async function WishlistItems() {
 function WishlistCard({
   item,
   game,
-  pricesLoaded,
   stores,
 }: {
   item: Item;
-  game: GameDetails | undefined;
-  pricesLoaded: boolean;
+  game: GameDetails | undefined; // undefined: its batch failed or CheapShark had no usable record
   stores: Record<string, Store>;
 }) {
   const best = game?.offers[0]; // only valid prices, cheapest first
@@ -161,10 +166,10 @@ function WishlistCard({
           <p className="line-clamp-2 font-medium">{item.title}</p>
           <p className="font-mono text-caption text-muted tabular-nums">
             {best
-              ? `Now ${formatPrice(best.price)} at ${stores[best.storeID]?.storeName ?? "a store"}`
-              : !pricesLoaded || !game || game.skippedOffers > 0
+              ? `Now ${formatPrice(best.price)} at ${storeNameOf(stores, best.storeID)}`
+              : !game || game.skippedOffers > 0
                 ? "Price unavailable" // we do not know the price
-                : "Not on sale anywhere right now" /* CheapShark listed no offers */}
+                : "Not on sale anywhere right now" /* only a confirmed empty offer list */}
           </p>
           {reached && (
             <p className="mt-2 inline-block bg-buy px-2 py-1 font-mono text-caption font-medium text-board">

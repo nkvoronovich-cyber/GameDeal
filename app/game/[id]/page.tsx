@@ -15,6 +15,7 @@
  */
 import type { Metadata } from "next";
 import Image from "next/image";
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 import WishlistButton from "@/components/wishlist/WishlistButton";
@@ -27,29 +28,49 @@ import {
   dealRedirectUrl,
   getDealRatings,
   getGameDetails,
-  getStores,
-  indexStores,
+  getStoreIndexOrEmpty,
   storeLogoUrl,
+  storeNameOf,
+  type GameDetails,
 } from "@/lib/cheapshark";
 import { bestMatchedRating, discountPercent } from "@/lib/cheapsharkParse";
 import { getBuyOrWait } from "@/lib/dealLogic";
-import { formatDate, formatPrice } from "@/lib/format";
+import { formatDate, formatPrice, formatTimeUtc } from "@/lib/format";
 import { hasSteamHero, steamHeroUrl } from "@/lib/steamImages";
 import { gameIdSchema } from "@/lib/validation";
 
-/** Validate the id and load the game; `null` means "show 404". */
-async function loadGame(rawId: string) {
+/**
+ * Validate the id and load the game. Three different outcomes (audit M5):
+ * - "found": show the page;
+ * - "missing": the id is invalid or CheapShark says the game does not exist → 404;
+ * - "unavailable": CheapShark did not answer properly (timeout, 429, 5xx,
+ *   unreadable data). We do not know whether the game exists, so we must not
+ *   say "not found": we offer to try again instead.
+ */
+type LoadResult =
+  | { status: "found"; id: string; game: GameDetails }
+  | { status: "missing" }
+  | { status: "unavailable"; id: string };
+
+async function loadGame(rawId: string): Promise<LoadResult> {
   const parsed = gameIdSchema.safeParse(rawId);
-  if (!parsed.success) return null;
-  const game = await getGameDetails(parsed.data);
-  return game ? { id: parsed.data, game } : null;
+  if (!parsed.success) return { status: "missing" };
+  try {
+    const game = await getGameDetails(parsed.data);
+    return game ? { status: "found", id: parsed.data, game } : { status: "missing" };
+  } catch (error) {
+    console.error(`Could not load game ${parsed.data}`, error);
+    return { status: "unavailable", id: parsed.data };
+  }
 }
 
 export async function generateMetadata({ params }: PageProps<"/game/[id]">): Promise<Metadata> {
   const { id } = await params;
   // getGameDetails is cached, so the page below reuses this same result.
-  const loaded = await loadGame(id).catch(() => null);
-  if (!loaded) return { title: "Game not found" };
+  const loaded = await loadGame(id);
+  if (loaded.status === "missing") return { title: "Game not found" };
+  // Provider trouble is not "not found"; keep it out of search results.
+  if (loaded.status === "unavailable") return { title: "Prices temporarily unavailable", robots: { index: false } };
 
   const { game } = loaded;
   const title = game.info.title;
@@ -71,12 +92,14 @@ export async function generateMetadata({ params }: PageProps<"/game/[id]">): Pro
 export default async function GamePage({ params }: PageProps<"/game/[id]">) {
   const { id } = await params;
   const loaded = await loadGame(id);
-  if (!loaded) notFound();
+  if (loaded.status === "missing") notFound();
+  if (loaded.status === "unavailable") return <PricesUnavailable gameId={loaded.id} />;
 
   const { game } = loaded;
   const steamAppId = game.info.steamAppID;
+  // Each extra lookup fails on its own without hiding the prices (audit M5).
   const [stores, ratings, hasHero] = await Promise.all([
-    getStores().then(indexStores),
+    getStoreIndexOrEmpty(), // names only: offers stay, shown as "Store #7"
     // Deal Rating is "nice to have": if this lookup fails we still show the page.
     getDealRatings(loaded.id, game.info.title).catch(() => ({}) as Record<string, number>),
     steamAppId ? hasSteamHero(steamAppId) : Promise.resolve(false),
@@ -152,7 +175,7 @@ export default async function GamePage({ params }: PageProps<"/game/[id]">) {
             ) : (
               <p className="text-body text-muted">{game.skippedOffers > 0 ? "Price unavailable" : "Not on sale"}</p>
             )}
-            {best && <p className="text-caption text-muted">at {stores[best.storeID]?.storeName ?? "unknown store"}</p>}
+            {best && <p className="text-caption text-muted">at {storeNameOf(stores, best.storeID)}</p>}
           </div>
           <div className="flex flex-col gap-2 bg-panel p-4">
             <p className="label-caps">Lowest ever</p>
@@ -176,12 +199,20 @@ export default async function GamePage({ params }: PageProps<"/game/[id]">) {
         {best && best.retailPrice !== null && (
           <SavingsReceipt
             title={game.info.title}
-            storeName={stores[best.storeID]?.storeName ?? "unknown store"}
+            storeName={storeNameOf(stores, best.storeID)}
             price={best.price}
             normalPrice={best.retailPrice}
             lowestEver={lowestEver?.price ?? null}
           />
         )}
+        {/* When CheapShark reported these prices. It is kept with the cached
+            data, so it shows how fresh the page is; snapshots use the same time. */}
+        <p className="text-caption text-muted sm:col-span-2">
+          Prices checked{" "}
+          <time dateTime={game.observedAt} data-observed-at={game.observedAt}>
+            {formatTimeUtc(game.observedAt)}
+          </time>
+        </p>
       </section>
 
       <section aria-labelledby="offers-heading" className="flex flex-col gap-4">
@@ -207,7 +238,7 @@ export default async function GamePage({ params }: PageProps<"/game/[id]">) {
           <ol>
             {offers.map((offer, index) => {
               const store = stores[offer.storeID];
-              const storeName = store?.storeName ?? `Store #${offer.storeID}`;
+              const storeName = storeNameOf(stores, offer.storeID);
               const rating = ratings[offer.dealID]; // by deal, not store: editions differ
               const percentOff = discountPercent(offer.price, offer.retailPrice);
               return (
@@ -269,9 +300,33 @@ export default async function GamePage({ params }: PageProps<"/game/[id]">) {
       {/* Saves today's real best price for future price-history charts (renders nothing). */}
       {best && (
         <Suspense fallback={null}>
-          <PriceSnapshotRecorder gameId={loaded.id} bestPrice={best.price} storeId={best.storeID} />
+          <PriceSnapshotRecorder gameId={loaded.id} bestPrice={best.price} storeId={best.storeID} observedAt={game.observedAt} />
         </Suspense>
       )}
     </article>
+  );
+}
+
+/**
+ * Shown when CheapShark did not answer (timeout, rate limit, server error).
+ * Rendered on the server, so it works without JavaScript; "Try again" simply
+ * loads the page again. Unexpected errors still go to error.tsx.
+ */
+function PricesUnavailable({ gameId }: { gameId: string }) {
+  return (
+    <div role="alert" className="flex flex-col items-start gap-4">
+      <h1 className="text-display font-semibold">Prices could not be loaded</h1>
+      <p className="max-w-prose text-muted">
+        The price service did not respond. This is usually temporary, so please try again in a minute.
+      </p>
+      <div className="flex gap-4">
+        <a href={`/game/${gameId}`} className="btn-primary">
+          Try again
+        </a>
+        <Link href="/" className="btn-secondary">
+          Back to home
+        </Link>
+      </div>
+    </div>
   );
 }

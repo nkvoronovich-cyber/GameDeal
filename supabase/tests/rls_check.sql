@@ -2,7 +2,10 @@
 --
 -- What it proves: two different users cannot see or change each other's data,
 -- anonymous visitors cannot read wishlists, and nobody except the server
--- (service_role) can write price history.
+-- (service_role) can write price history. Since audit task L2 also: the
+-- database alone sets a wishlist row's id, owner and time; cover URLs are
+-- length-limited; and the server role can add price snapshots but not change
+-- them or write users' data. Needs all four files in supabase/migrations/.
 --
 -- How to run: in a DISPOSABLE Supabase project only (never the live one),
 -- paste the whole file into Dashboard → SQL Editor → Run.
@@ -116,6 +119,50 @@ begin
   delete from public.wishlist_items where title like 'Filler %';
 end $$;
 
+-- Audit task L2: the database, not the client, decides owner, id and time.
+do $$
+declare r record;
+begin
+  insert into public.wishlist_items (game_id, title) values ('614', 'Defaults check')
+  returning id, user_id, created_at into r;
+  if r.id is null or r.user_id <> '11111111-1111-4111-8111-111111111111' or r.created_at <> now() then
+    raise exception 'FAIL 9: an ordinary insert did not get a database-assigned id, owner and time';
+  end if;
+  delete from public.wishlist_items where game_id = '614';
+
+  begin
+    insert into public.wishlist_items (id, game_id, title) values (gen_random_uuid(), '615', 'Own id');
+    raise exception 'FAIL 9: a client chose its own row id';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    -- Her own id: RLS would allow it, the column grant must still refuse it.
+    insert into public.wishlist_items (user_id, game_id, title)
+    values ('11111111-1111-4111-8111-111111111111', '616', 'Own user_id');
+    raise exception 'FAIL 9: a client sent user_id itself';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    insert into public.wishlist_items (created_at, game_id, title) values ('2000-01-01', '617', 'Backdated');
+    raise exception 'FAIL 9: a client backdated created_at';
+  exception when insufficient_privilege then null;
+  end;
+  raise notice 'PASS 9: inserts get id, owner and time from the database; explicit values are refused';
+
+  begin
+    insert into public.wishlist_items (game_id, title, thumb) values ('618', 'Long cover', 'https://' || repeat('a', 600));
+    raise exception 'FAIL 10: a 600-character cover URL was accepted';
+  exception when check_violation then
+    raise notice 'PASS 10: cover URLs are limited to 500 characters (untrusted client data)';
+  end;
+  begin
+    update public.profiles set created_at = now() where id = '11111111-1111-4111-8111-111111111111';
+    raise exception 'FAIL 10: profiles.created_at should not be updatable';
+  exception when insufficient_privilege then
+    raise notice 'PASS 10: only display_name is updatable in profiles';
+  end;
+end $$;
+
 -- -------------------------------------------------------------- as Bob ---
 select set_config('request.jwt.claims', '{"sub": "22222222-2222-4222-8222-222222222222", "role": "authenticated"}', true);
 
@@ -165,6 +212,17 @@ begin
   exception when insufficient_privilege then
     raise notice 'PASS 6: users cannot create profiles directly';
   end;
+  begin
+    update public.price_snapshots set best_price = 0 where game_id = '612';
+    raise exception 'FAIL 6: a logged-in user may update price history';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    delete from public.price_snapshots where game_id = '612';
+    raise exception 'FAIL 6: a logged-in user may delete price history';
+  exception when insufficient_privilege then
+    raise notice 'PASS 6: logged-in users cannot update or delete price history';
+  end;
 end $$;
 
 -- ------------------------------------------------- as anonymous visitor ---
@@ -191,6 +249,17 @@ begin
   exception when insufficient_privilege then
     raise notice 'PASS 7: anonymous visitors cannot write price history';
   end;
+  begin
+    update public.price_snapshots set best_price = 0 where game_id = '612';
+    raise exception 'FAIL 7: an anonymous visitor may update price history';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    delete from public.price_snapshots where game_id = '612';
+    raise exception 'FAIL 7: an anonymous visitor may delete price history';
+  exception when insufficient_privilege then
+    raise notice 'PASS 7: anonymous visitors cannot update or delete price history';
+  end;
   perform count(*) from public.price_snapshots;  -- must not raise
   raise notice 'PASS 7: anonymous visitors can read price history (public data)';
 end $$;
@@ -213,6 +282,36 @@ begin
     raise exception 'FAIL 8: the first observation of the day should be kept';
   end if;
   raise notice 'PASS 8: server can write snapshots; max one per game per UTC day';
+end $$;
+
+-- Audit task L2: the secret key may only add price observations. It never
+-- changes them and never writes users' data. (The test project's extra read
+-- and delete rights from supabase/tests/disposable_setup.sql are not tested
+-- here, so this file passes in both the test and a fresh project.)
+do $$
+begin
+  begin
+    update public.price_snapshots set best_price = 0 where game_id = '999999998';
+    raise exception 'FAIL 11: the server role may change recorded prices';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    insert into public.wishlist_items (user_id, game_id, title)
+    values ('11111111-1111-4111-8111-111111111111', '619', 'Planted by the server');
+    raise exception 'FAIL 11: the server role may write wishlists';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    update public.wishlist_items set target_price = 0 where game_id = '612';
+    raise exception 'FAIL 11: the server role may change wishlists';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    update public.profiles set display_name = 'Server was here' where id = '11111111-1111-4111-8111-111111111111';
+    raise exception 'FAIL 11: the server role may change profiles';
+  exception when insufficient_privilege then null;
+  end;
+  raise notice 'PASS 11: the server role can add snapshots but cannot change them or write user data';
 end $$;
 
 rollback;

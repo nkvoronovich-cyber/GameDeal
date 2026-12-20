@@ -13,20 +13,33 @@
  * - Best effort: if Supabase is down or not configured, the game page still
  *   works; we only log the problem.
  *
- * Note: CheapShark responses are cached for up to 10 minutes, so an
- * observation can be up to 10 minutes older than its `captured_at` time.
+ * - Dated by observation (audit task H2): `captured_at` is the moment
+ *   CheapShark reported the price (`observedAt`), not the moment of this write,
+ *   so a price fetched at 23:59 UTC and written at 00:01 counts for the earlier
+ *   day. Observations older than 15 minutes, from the future or without a
+ *   valid time are skipped (rules in lib/snapshotPolicy.ts).
+ * - If two writes race for the same game and day, the database keeps the
+ *   first and ignores the second (ON CONFLICT DO NOTHING): the winning row is
+ *   never changed afterwards.
  */
 import "server-only";
 import { createAdminClient } from "./supabase/admin";
 import { parseMoney } from "./cheapsharkParse";
+import { checkObservation } from "./snapshotPolicy";
 import { gameIdSchema, storeIdSchema } from "./validation";
 
-type Observation = { gameId: string; bestPrice: number; storeId: string };
+type Observation = { gameId: string; bestPrice: number; storeId: string; observedAt: string };
 
-export async function recordPriceSnapshot({ gameId, bestPrice, storeId }: Observation): Promise<void> {
+export async function recordPriceSnapshot({ gameId, bestPrice, storeId, observedAt }: Observation): Promise<void> {
   // Second line of defence: never store something that is not a real price.
   if (parseMoney(bestPrice) === null || !storeIdSchema.safeParse(storeId).success || !gameIdSchema.safeParse(gameId).success) {
     console.error("Price snapshot skipped: invalid observation");
+    return;
+  }
+
+  const timing = checkObservation(observedAt, new Date());
+  if (!timing.ok) {
+    console.error(`Price snapshot skipped: observation is ${timing.reason}`);
     return;
   }
 
@@ -38,6 +51,7 @@ export async function recordPriceSnapshot({ gameId, bestPrice, storeId }: Observ
       game_id: gameIdSchema.parse(gameId),
       best_price: bestPrice,
       store_id: storeId,
+      captured_at: timing.capturedAt, // the database derives captured_on (UTC day) from this
     },
     { onConflict: "game_id,captured_on", ignoreDuplicates: true },
   );

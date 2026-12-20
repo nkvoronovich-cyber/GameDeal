@@ -1,6 +1,8 @@
 -- Setup for the DISPOSABLE test project only. Never run this in the live project.
--- (Audit task M9.) Run it once in the test project's SQL Editor, after the
--- three files in supabase/migrations/.
+-- (Audit task M9.) Run it in the test project's SQL Editor after the files in
+-- supabase/migrations/, and again after any later migration that revokes
+-- rights (20261220130000_narrow_privileges.sql removes these, audit L2).
+-- Safe to run more than once.
 --
 -- 1. The marker that lets supabase/tests/rls_check.sql run here.
 create schema if not exists gamedeal_disposable;

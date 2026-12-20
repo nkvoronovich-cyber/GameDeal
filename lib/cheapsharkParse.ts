@@ -124,7 +124,7 @@ export type SearchResult = { gameID: string; external: string; cheapest: number 
 /** A store's current offer for one game. Only offers with a valid price exist. */
 export type GameOffer = { dealID: string; storeID: string; price: number; retailPrice: number | null };
 
-export type GameDetails = {
+export type ParsedGameDetails = {
   info: { title: string; thumb: string; steamAppID: string | null };
   /** Cheapest price ever recorded, or null when CheapShark gave none. */
   lowestEver: { price: number; date: number | null } | null;
@@ -171,7 +171,7 @@ export function normalizeSearchResults(raw: unknown): SearchResult[] {
 }
 
 /** One game's details, or null if the record itself is unusable (no title). */
-export function normalizeGame(raw: unknown): GameDetails | null {
+export function normalizeGame(raw: unknown): ParsedGameDetails | null {
   const game = rawGameSchema.safeParse(raw);
   if (!game.success) return null;
 
@@ -199,9 +199,9 @@ export function normalizeGame(raw: unknown): GameDetails | null {
 }
 
 /** /games?ids= answer: id → game. Keys that are not valid ids and unusable games are left out. */
-export function normalizeGameMap(raw: unknown): Record<string, GameDetails> {
+export function normalizeGameMap(raw: unknown): Record<string, ParsedGameDetails> {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("CheapShark /games?ids: expected an object");
-  const games: Record<string, GameDetails> = {};
+  const games: Record<string, ParsedGameDetails> = {};
   for (const [id, value] of Object.entries(raw)) {
     if (!gameIdSchema.safeParse(id).success) continue;
     const game = normalizeGame(value);

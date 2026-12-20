@@ -128,3 +128,43 @@ One line per decision: what was chosen and why. Feeds the report's "selection of
 - The snapshot writer re-checks price, store id and game id itself (second line of defence), so only real observations reach price history.
 - Types are `number | null` instead of `number`, so TypeScript lists every place that assumed a price is always known.
 - Large monospace type is used only for real prices; "Price unavailable" and "Unknown" are written in normal text, so a big number always means a known price (and the words fit at 360 px).
+
+## Snapshots dated by observation (audit task H2)
+
+- A snapshot's `captured_at` is the moment CheapShark reported the price, stamped inside the cached fetch function, not the moment of the database write: the write runs after the response and the data may come from the cache, so write time can be minutes later and even on the next UTC day.
+- The timestamp is created inside the `'use cache'` function, so Next.js stores it with the result (documented behaviour): a cache hit returns the original time and a failed refresh, which throws, never creates a newer one.
+- No database change: `captured_on` is already generated from `captured_at`, so sending the right `captured_at` puts each observation on the right day, and the existing unique (game, day) rule plus "do nothing on conflict" keeps the first writer unchanged.
+- Writes accept observations at most 15 minutes old (cache freshness 10 minutes plus slack) and at most 1 minute in the future (clock skew); this limit is defined in `lib/snapshotPolicy.ts`, separately from the cache settings, because the two answer different questions (how fresh a page may be vs. how old a stored observation may be).
+- The page shows "Prices checked <time> UTC" from the same timestamp, so visitors can see how fresh the prices are and the test can compare the page with the stored row.
+- Old rows (written before this change) are documented, not rewritten or deleted: inventing better timestamps for them would be fabricating history.
+
+## Keep good results when one lookup fails (audit task M5)
+
+- A game lookup has three outcomes, not two: found, missing (CheapShark says the id does not exist → 404) and unavailable (timeout, 429, 5xx, unreadable answer). "Unavailable" must never be shown as "not found", because we do not know that.
+- The "prices could not be loaded" state for a game is rendered by the page itself (with a plain "Try again" link), not by throwing to error.tsx. It then works without JavaScript, gets an honest page title, and can be tested over HTTP. error.tsx stays for unexpected errors.
+- Wishlist price batches use `Promise.allSettled`: each batch of 25 succeeds or fails on its own, so one failed request only costs its own prices. Ids of failed batches are reported separately (`failedIds`) so the page can say how many prices are missing.
+- Store names are decoration: if the store list fails, offers are still shown, named "Store #<id>". Deal ratings and Steam artwork were already optional.
+- Only a confirmed empty offer list says "Not on sale"; a failed batch, an unknown id or a malformed record all say "Price unavailable".
+- "Add to wishlist" tells a provider failure ("try again in a minute") apart from an unknown game ("could not be found").
+
+## Strict BUY threshold (audit task L3)
+
+- BUY uses the spec's rule exactly, `price ≤ low × 1.10`, checked as `price in cents × 100 ≤ low in cents × 110`. Both sides are whole numbers, so the limit is never rounded: for a $2.28 low the limit is $2.508, and $2.51 is not BUY. The old code rounded the limit to the nearest cent first ($2.51), which let prices up to half a cent above the written rule count as BUY.
+
+## Narrow effective database rights (audit task L2)
+
+- Changes to the database go in a new forward migration (`20261220130000_narrow_privileges.sql`); the three original migration files stay as they were applied.
+- Logged-in users may insert only `game_id, title, thumb, target_price` (column-level `GRANT INSERT`), so `id`, `user_id` and `created_at` always come from the database. RLS alone only stopped `user_id` from naming someone else; it could not stop a client choosing its own id or backdating `created_at`.
+- Wishlist title and cover are treated as untrusted client data, because the Data API lets users skip our server: the database limits their size (cover ≤ 500 characters, like the existing 200 for titles), they are shown only to their owner, and they never feed the shared price history.
+- The secret key's role (`service_role`) gets explicit `revoke all` plus `select, insert` on `price_snapshots` only, instead of relying on project defaults. Older Supabase projects gave it every right on every table; the app only adds snapshots, so a leaked key should not be able to read or wipe wishlists through the Data API.
+- Effective rights are measured, not assumed: a read-only catalog report (`supabase/tests/privileges_report.sql`) and an integration check that probes every role × table × operation with requests that cannot change data (filters that match no row, or rows that break a CHECK, because Postgres checks the privilege first).
+- Default privileges for future tables are recorded but not changed: altering them affects every later table and the dashboard's behaviour, while explicit `revoke all` per table already gives the same protection.
+
+## Reproducible setup and submission (audit task H3)
+
+- The README replaces the create-next-app starter text with the real setup: prerequisites, `npm ci` (locked versions), environment variables by name only, migration order, Supabase origin and email-template settings, safe test commands and demo limitations.
+- `npm ci` instead of `npm install` in all instructions, because it installs exactly what `package-lock.json` records and fails instead of silently changing versions.
+- `package.json` declares `"engines": { "node": ">=20.9.0" }` (the minimum for Next.js 16) and a `typecheck` script (`next typegen && tsc --noEmit`), because `tsc` alone fails on a fresh clone until Next.js has generated its route types.
+- The submitted version is marked with a git tag, because a tag names one exact commit forever, while a branch moves.
+- Machine-specific files (`.claude/launch.json`, `.claude/settings.local.json`, `.vscode/`) are git-ignored; the shared `.claude/settings.json` (it blocks AI tools from committing or pushing) stays tracked.
+- Every handover lists new untracked files, because a commit with only the changed files compiled nowhere but here: it lacked `lib/snapshotPolicy.ts` and lost 6 unit tests without any test failing.

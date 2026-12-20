@@ -202,6 +202,133 @@ Test bugs found on the way (fixed, not app bugs): zod 4 rejects a *missing* key 
 
 Not covered here: provider failures and partial batches (audit task M5); stored rows from before this fix are not re-checked (audit task H2 deals with old rows).
 
+### 3.0.2 Snapshots dated by observation (audit task H2), 2026-12-20
+
+**Before:** `captured_at` was filled by the database at write time (`default now()`), while the write runs after the response and the price may come from a cache up to 1 hour old. A price fetched at 23:59 UTC and written at 00:01 would have taken the next day's slot.
+**Now:** the fetch time (`observedAt`) is stamped inside the cached CheapShark function, shown on the page, carried to the deferred write and stored as `captured_at`; `lib/snapshotPolicy.ts` skips observations older than 15 minutes, more than 1 minute in the future, or invalid. No schema change was needed: `captured_on` is already generated from `captured_at`.
+
+| Check | Result |
+|---|---|
+| Unit tests `tests/snapshotPolicy.test.ts` with a fixed clock: 23:59 fetch / 00:01 write → earlier day; 00:02 fetch → new day; stored time = observation time 9 minutes later (cache hit); exactly 15 min accepted, 15 min 1 s skipped; 30 s ahead accepted, 5 min ahead skipped; invalid formats and impossible dates skipped | PASS 6/6 (99/99 unit tests in total) |
+| Integration H1: `captured_at` of the stored row equals the "Prices checked" time on the page | PASS |
+| Integration H4: a second view (cache hit) shows the same time, and the row still matches | PASS (both views `2026-12-20T12:52:57.832Z`) |
+| Integration H5 (database, fixed past timestamps written exactly like the app): 23:59 observation written twice → only 10 Jan; 00:02 → own day 11 Jan; two simultaneous writes for 12 Jan → one row whose price and time belong together; a later write leaves it unchanged; 3 rows in total | PASS |
+| Offline O12: app whose database is a closed local port → game page 200 with prices; "Could not record price snapshot" logged | PASS. (Missing configuration: O1–O11 run with Supabase off and every page works) |
+| `npm run test:integration` twice; `npm run test:offline-app` | PASS 26/26 both times, cleanup verified; offline 12/12 |
+| Browser, fixture app, 1280 px and 360 px: "Prices checked 20 Dec 2026, 12:55 UTC" under the price boxes and receipt | PASS, no horizontal scroll at 360 px |
+| Fresh workspace (`npm ci`, no env files): lint, typegen + tsc, tests, build | PASS |
+| Existing live rows (read-only, public key) | 4 rows, all 2026-12-20 09:53–10:32 UTC, none $0. Documented in DATABASE.md; not changed |
+
+**Not tested at app level:** a *failed background refresh* keeping the old time. It would need waiting 10+ minutes for the cache to go stale. It follows from the design (the time is created only after a successful answer, inside the cached function; a refresh that throws stores nothing) and is covered indirectly: an old time is never stored once it is over 15 minutes (unit test).
+
+### 3.0.3 Keep good results when one lookup fails (audit task M5), 2026-12-20
+
+**Before:** the wishlist loaded every price batch and the store list with one `Promise.all`, so any one failure hid every price; a failed store list also broke the game page and the home board; a timeout, 429 or 5xx on a game page produced the title "Game not found", and in "Add to wishlist" it produced "This game could not be found."; and a failed add never showed its message (the toggle displayed the other form's state).
+**Now** four outcomes are kept apart: *found*; *missing* (CheapShark says the id does not exist → 404 / "could not be found"); *unavailable* (provider failure → "Prices could not be loaded" with **Try again**, title "Prices temporarily unavailable", not indexed); and, inside a batch, *absent* (no usable record → "Price unavailable"). Only a confirmed empty offer list says "Not on sale" / "No store is selling this game". Each wishlist batch succeeds or fails on its own (`Promise.allSettled`); store names fall back to "Store #7".
+
+New fixture behaviour (`tests/integration/fixtures.mjs`): ids answering 429, 503 and after 12 s (the app's limit is 10 s); a games "Soldout" (empty offer list) and "Nohistory" (price, no all-time low); 50 generated wishlist games in two batches of 25, the second batch answering 503, one malformed record and one sold-out game in the first; a switch that makes `/stores` fail.
+
+| Check | Before M5 (last commit + new tests) | After |
+|---|---|---|
+| O13 game page with 429 / 503 / timeout: retry page, title not "not found" | FAIL: title "Game not found", no retry text in the HTML (the error page only appeared in the browser) | PASS: all three show the retry page, title "Prices temporarily unavailable" |
+| O5 genuine unknown id → not-found page | PASS | PASS |
+| O14 Soldout says "No store is selling…"; Nohistory keeps $6.66 with an unknown low | PASS (already correct after H1) | PASS |
+| O15 store list down: offers kept as "Store #1"/"Store #7"; home board keeps its deals | FAIL: the game page errored | PASS |
+| O12 database unreachable (H2) on that same app | FAIL as a side effect (page errored before the write) | PASS |
+| M1 add form without JavaScript (control: a real game is added) | PASS | PASS |
+| M2 add while CheapShark answers 429: "try again" message, nothing saved | FAIL: "This game could not be found." | PASS |
+| M3 add for an unknown id: "This game could not be found.", nothing saved | PASS | PASS |
+| M4 50-game wishlist: one failed batch + one malformed record | FAIL: every price lost ("00 lost its price") | PASS: 50 listed; 23 priced, 1 "Not on sale" (confirmed empty), 26 "Price unavailable"; notice "25 of 50 current prices could not be loaded." |
+| `npm run test:offline-app` | 12 passed, 3 failed | 15/15 |
+| `npm run test:integration` | 25 passed, 5 failed (M2, M4, and H1/H2/H4 because the old copy has no H2 code) | 30/30 twice, cleanup verified both times |
+| Browser, 360 px: retry page | | PASS: one h1, no horizontal scroll, "Try again" links to the same game |
+| Fresh workspace (`npm ci`, no env files): lint, typegen + tsc, 99 unit tests, build | | PASS |
+
+The malformed-record rule itself is also a unit test (`normalizeGameMap` in `tests/cheapsharkParse.test.ts`).
+
+**NOT RUN, manual check:** the add button's error message **with JavaScript on**. The automated test submits the form without JavaScript, where the server renders the message, and that test also passed on the old code, so it cannot tell the toggle fix apart. A browser check needs a signed-in session in the browser pane. Handing it one without putting the session value in the chat was refused by the pane, so it was not done. How to check: sign in, open a game that is not on your wishlist, stop the network (DevTools → Offline) or wait for a CheapShark outage, press **+ Add to wishlist**: a red message must appear under the button.
+
+### 3.0.4 Strict BUY threshold (audit task L3), 2026-12-20
+
+**Before:** the BUY limit was rounded to whole cents before comparing (`round(228 × 1.1) = 251`), so for a $2.28 low a price of $2.51 counted as BUY although the spec says `≤ $2.508`. An old unit test even asserted that result.
+**Now** the comparison is `price in cents × 100 ≤ low in cents × 110`, whole numbers on both sides, nothing rounded. BUY is still checked before GOOD DEAL.
+
+| Check (`tests/dealLogic.test.ts`) | Before L3 (old code + new tests) | After |
+|---|---|---|
+| $2.28 low: $2.50 is BUY, $2.51 is not | FAIL: $2.51 was BUY | PASS |
+| $10 low: exactly $11 is BUY, $11.01 is not | PASS (1000 × 1.1 happens to round to exactly 1100) | PASS |
+| $2.51 vs $2.28 with rating 9 falls through to GOOD DEAL | FAIL: BUY | PASS |
+| Zero low: BUY only at $0; unknown low never BUY; rating boundary 8 / 7.9; BUY beats a low rating; target, rarity, savings tests | PASS | PASS |
+| `node --test tests/dealLogic.test.ts` | 15 passed, 2 failed | 17/17 |
+| `npm run test:offline-app` (badges rendered from fixtures, incl. O7 WAIT and O9 Free → BUY) | | 15/15 |
+| Fresh workspace (`npm ci`, no env files): lint, typegen + tsc, 100 unit tests, build | | PASS |
+
+**NOT RUN:** `npm run test:integration` (L3 changes no database code and no page; the badge rendering is covered by the offline check), and a browser check (no fixture or real game sits between a rounded and an exact limit, so the page would look the same before and after).
+
+### 3.0.5 Narrow effective database rights (audit task L2), 2026-12-20
+
+**Before:** logged-in users had INSERT on every wishlist column, so through the Data API they could choose a row's `id` and backdate `created_at` (RLS only stopped `user_id` from naming someone else); cover URLs had no length limit; and the migrations never revoked anything from `service_role`, so on projects with Supabase's older default privileges the secret key could change prices and read, change or empty every wishlist and profile, and execute the trigger functions.
+**Now** (forward migration `20261220130000_narrow_privileges.sql`): column-level insert (`game_id, title, thumb, target_price`), cover ≤ 500 characters, `service_role` limited to `select, insert` on `price_snapshots`. The add action drops a cover over 500 characters instead of failing the add.
+
+Local engine: PGlite with the Supabase role stub (section 1.2), both default styles: **legacy** (new tables fully granted to all API roles) and **none** (newer projects), each with and without `disposable_setup.sql`.
+
+| Check | Before L2 (old migrations + new checks) | After |
+|---|---|---|
+| `rls_check.sql` PASS 9: ordinary insert gets database id, owner, time; explicit `id`, own `user_id`, `created_at` refused | FAIL 9 "a client chose its own row id" (both default styles) | PASS, all 4 combinations |
+| PASS 10: 600-character cover refused; `profiles.created_at` not updatable | not reached | PASS |
+| PASS 6 / 7: logged-in and anonymous users cannot update or delete snapshots | not reached | PASS |
+| PASS 11: server role cannot change snapshots or write wishlists / profiles | not reached (report shows it could: legacy defaults gave it every right) | PASS |
+| Mutation: the `service_role` revoke removed from the migration | | stops with FAIL 11 (the check catches it) |
+| `privileges_report.sql`, legacy defaults | `service_role`: all 7 rights on all three tables, EXECUTE on both trigger functions; `authenticated`: INSERT on the whole wishlist table | `service_role`: `price_snapshots` INSERT, SELECT only, no EXECUTE; `authenticated`: INSERT on 4 columns only |
+
+Hosted, disposable test project (`npm run test:integration`), effective rights asked through the Data API (check L2a):
+
+| Check | Before L2 (test project without the new migration) | After |
+|---|---|---|
+| L2a `anon` | `price_snapshots: select` only ✔ | PASS: `price_snapshots: select` only |
+| L2a `authenticated` | FAIL: wishlist also allows `insert(id)`, `insert(created_at)`; `insert(user_id)` stopped only by RLS | PASS: profiles `select, update(display_name)`; wishlist `select, insert, update(target_price), delete` (explicit id / user_id / created_at: permission denied); snapshots `select` |
+| L2a `service_role` | already only the test-only rights (`select` on profiles / wishlist, `select, insert, delete` on snapshots): this newer project's defaults grant it nothing | PASS: unchanged (snapshots `select, insert` + the test-only rights re-granted by `disposable_setup.sql`) |
+| L2b 600-character cover refused | FAIL: accepted | PASS: `23514`, nothing saved |
+| W1 database-assigned id and `created_at` | PASS | PASS |
+| H1 the app's server writer stores a snapshot on a fixture game | PASS | PASS (12.34, store 1, today's UTC day) |
+| M1 the real add form (server action) still adds a game under the column grant | PASS | PASS |
+| Whole run | 29 passed, 3 failed (L2a, L2b, and I5 as a side effect of the accepted L2b row; L2b now removes such a row at once) | **32/32 twice**, cleanup verified both times |
+
+Test project, applied by the owner in the SQL Editor on 2026-12-20: the migration, then `disposable_setup.sql` again (success), then `rls_check.sql`: finished without error (the editor showed the last result row, `set_config`; any FAIL would have stopped it with an error). Then `npm run test:integration` twice, by the agent.
+**Hosted settings, live project: unverified, NOT RUN.** The migration is not applied there and its effective rights are not recorded; nothing was written to it. Step-by-step instructions (read-only report before and after, a pre-check, apply, smoke test): DATABASE.md, "Applying the L2 migration to the live project".
+
+Also run: fresh workspace (`npm ci`, no env files) lint, typegen + tsc, 100 unit tests, build: PASS. `npm run test:offline-app`: 15/15.
+
+### 3.0.6 Reproducible setup and submission (audit task H3), 2026-12-20
+
+**Before:** `README.md` was the create-next-app starter. On a fresh clone of the last commit (`eeb60db`) its only instruction, `npm run dev`, fails (`'next' is not recognized`): nothing says to install, configure the environment or create the database. Also, a commit of only the tracked files (forgetting the new ones) fails the type check (`Cannot find module './snapshotPolicy'`), while `npm test` still reports success with 94 instead of 100 tests.
+
+**Inventory (2026-12-20, working tree):**
+
+| Group | Paths |
+|---|---|
+| **New files the next commit must add** | `lib/snapshotPolicy.ts` (H2, imported by `lib/priceHistory.ts`), `tests/snapshotPolicy.test.ts` (H2), `supabase/migrations/20261220130000_narrow_privileges.sql` (L2), `supabase/tests/privileges_report.sql` (L2) |
+| Changed tracked files | H2/M5/L3/L2 code, tests and docs (see `git status`), plus `README.md`, `package.json`, `.gitignore`, `AGENTS.md` (H3) |
+| Excluded (ignored) | `.env.local`, `.env.integration`, `node_modules/`, `.next/`, `tsconfig.tsbuildinfo`, `next-env.d.ts`, `.idea/`, `.vs/`, and since H3 `.vscode/`, `.claude/launch.json`, `.claude/settings.local.json` |
+| Templates | `.env.example`, `.env.integration.example`: placeholders only |
+| For the owner to decide | `@supabase/server` is in `dependencies` but imported nowhere; five starter images in `public/` (`file`, `globe`, `next`, `vercel`, `window` `.svg`) are unused; `.claude/settings.json` is tracked on purpose (shared rule that blocks AI commits) |
+
+**Secret scan** (working tree, 90 files, and the whole git history; values compared, never printed): no real key or the live project's ref appears anywhere; no `.env` file was ever committed. Key-shaped strings are readable placeholders or fakes (`sb_secret_your_…`, `…disposable…`, `never_read`, `unreachable`). The only real identifier is the **test** project's ref in this file, which is not secret (useless without its keys).
+
+**Candidate reproduction** (clean copy of tracked + required new files, no `node_modules`, `.next` or private env files; following the new README):
+
+| Step (README section) | Result |
+|---|---|
+| `npm ci` (2) | PASS, 368 packages from the lockfile |
+| `cp .env.example .env.local` (3.1), Supabase values left empty | done |
+| `npm run lint` (5) | PASS |
+| `npm run typecheck` (5) | PASS |
+| `npm test` (5) | PASS, 100/100 |
+| `npm run build` (4) | PASS, 11/11 pages |
+| `npm start` demo (4, 6): `/`, `/search?q=portal`, `/game/612`, `/login`, `/signup`, `/wishlist` | PASS: all HTTP 200, one `<h1>` each, live prices shown; login and wishlist say "Accounts are not available: Supabase is not configured on this server", as section 6 states |
+
+**NOT RUN (owner steps):** the real *candidate* check needs a commit: after the owner commits (including the four new files) and tags it, the tagged revision is cloned into a new folder and sections 2–5 are repeated, with the tag and commit id recorded here. The *closeout* (public URL, deployed revision = tested revision, final evidence from M3, M8, M10, M11) comes at the end of the plan (P5).
+
 ### 3.1 Automated integration test (`npm run test:integration`)
 
 Since M9 (section 3.0) the test uses a disposable project, a private app and fixed fixture prices. It creates throwaway, already-confirmed users through the Admin API (no emails are sent; random passwords, never printed), runs the checks below, then deletes everything it created and counts leftovers.
