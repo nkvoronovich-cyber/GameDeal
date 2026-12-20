@@ -339,7 +339,22 @@ Also run: fresh workspace (`npm ci`, no env files) lint, typegen + tsc, 100 unit
 | `npm run build` | PASS, 11/11 pages |
 | `npm start`: `/`, `/search?q=portal`, `/game/612`, `/login`, `/signup`, `/wishlist` | PASS: all HTTP 200, one `<h1>` each |
 
-Not covered by this check: features that need Supabase (sign-up, wishlist, price history) were verified separately against the disposable project (sections 3.0–3.0.5), not from this clone. The *closeout* (public URL, deployed revision = tested revision, final evidence from M3, M8, M10, M11) comes at the end of the plan (P5).
+Not covered by this check: features that need Supabase (sign-up, wishlist, price history) were verified separately against the disposable project (sections 3.0–3.0.5), not from this clone.
+
+**Candidate `candidate-2`, 2026-12-20.** Commit `de7af7b7e6935207d4cbc53df40db8daa64ad635` (M7, M6, L1, M1; 30 files including the six new ones). Tag and `main` on GitHub pointed to it. Cloned from GitHub at the tag into an empty folder (95 tracked files; only the two `.example` env files), no env file created:
+
+| Step | Result |
+|---|---|
+| `npm ci` | PASS, 368 packages |
+| `npm run lint` / `npm run typecheck` | PASS / PASS |
+| `npm test` | PASS, 128/128 |
+| `npm run build` | PASS, 11/11 pages |
+| `npm start`: `/`, `/search?q=batman`, `/game/612`, `/login`, `/signup` | PASS: HTTP 200, one `<h1>` each |
+| `npm start`: `/account`, `/wishlist` (Supabase off, so logged out) | PASS: streamed redirect to `/login?next=…` |
+| `npm start`: `/game/999999999` | PASS in a browser: "We couldn't find that page", one `<h1>`. The server HTML carries only the 404 marker; the heading is rendered by JavaScript, so without JavaScript this page is nearly empty (known, not changed by this candidate) |
+| `npm run test:offline-app` | PASS, 15/15 |
+
+Supabase features of this candidate were verified against the disposable project: `npm run test:integration` 44/44, twice (sections 3.0.7–3.0.10). The *closeout* (public URL, deployed revision = tested revision, final evidence from M3, M8, M10, M11) comes at the end of the plan (P5).
 
 ### 3.0.7 Wishlist limit: safe retries and owner-only counting (audit task M7), 2026-12-20
 
