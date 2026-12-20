@@ -11,10 +11,12 @@
  *   are also SameSite=Lax.
  * - Forms work even before JavaScript has loaded (progressive enhancement).
  * All input is validated with zod before it is sent to Supabase.
+ * Log-in and sign-up are rate limited per IP address (lib/requestLimits.ts).
  */
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
+import { allowRequest, RATE_LIMIT_MESSAGE } from "@/lib/requestLimits";
 import { getSiteUrl, getSupabaseConfig } from "@/lib/supabase/config";
 import { createClient } from "@/lib/supabase/server";
 import { logInSchema, safeNextPath, signUpSchema } from "@/lib/validation";
@@ -48,6 +50,7 @@ function text(formData: FormData, name: string): string {
 
 export async function signUpAction(_previous: AuthFormState, formData: FormData): Promise<AuthFormState> {
   if (!getSupabaseConfig()) return NOT_CONFIGURED;
+  if (!(await allowRequest("auth"))) return { status: "error", message: RATE_LIMIT_MESSAGE };
 
   const parsed = signUpSchema.safeParse({
     email: text(formData, "email"),
@@ -91,6 +94,7 @@ export async function signUpAction(_previous: AuthFormState, formData: FormData)
 
 export async function logInAction(_previous: AuthFormState, formData: FormData): Promise<AuthFormState> {
   if (!getSupabaseConfig()) return NOT_CONFIGURED;
+  if (!(await allowRequest("auth"))) return { status: "error", message: RATE_LIMIT_MESSAGE };
 
   const parsed = logInSchema.safeParse({
     email: text(formData, "email"),

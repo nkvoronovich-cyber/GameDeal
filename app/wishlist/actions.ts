@@ -4,6 +4,7 @@
  * Server Actions for the wishlist: add, remove, set target price.
  *
  * Every action:
+ * 0. is rate limited per IP address (lib/requestLimits.ts),
  * 1. checks the user itself with requireUser() (never trusts the page or proxy),
  * 2. validates the form input with zod,
  * 3. talks to Supabase AS THE USER, so Row Level Security applies,
@@ -17,6 +18,7 @@ import { AUTH_UNAVAILABLE_MESSAGE, requireUser } from "@/lib/auth";
 import { getGameDetails } from "@/lib/cheapshark";
 import { createClient } from "@/lib/supabase/server";
 import { actionResult, type ActionResult } from "@/lib/actionFeedback";
+import { allowRequest, RATE_LIMIT_MESSAGE } from "@/lib/requestLimits";
 import { gameIdSchema, targetPriceSchema, THUMB_MAX_LENGTH, WISHLIST_LIMIT } from "@/lib/validation";
 
 // Every result is stamped with the time it was produced (actionResult), so a
@@ -43,6 +45,7 @@ export async function addToWishlistAction(
   _previous: WishlistActionState,
   formData: FormData,
 ): Promise<WishlistActionState> {
+  if (!(await allowRequest("wishlist"))) return actionResult(false, RATE_LIMIT_MESSAGE);
   const gameId = gameIdSchema.safeParse(text(formData, "gameId"));
   if (!gameId.success) return invalidGame();
   const auth = await requireUser(`/game/${gameId.data}`);
@@ -91,6 +94,7 @@ export async function removeFromWishlistAction(
   _previous: WishlistActionState,
   formData: FormData,
 ): Promise<WishlistActionState> {
+  if (!(await allowRequest("wishlist"))) return actionResult(false, RATE_LIMIT_MESSAGE);
   const gameId = gameIdSchema.safeParse(text(formData, "gameId"));
   if (!gameId.success) return invalidGame();
   const auth = await requireUser("/wishlist");
@@ -118,6 +122,7 @@ export async function setTargetPriceAction(
   _previous: WishlistActionState,
   formData: FormData,
 ): Promise<WishlistActionState> {
+  if (!(await allowRequest("wishlist"))) return actionResult(false, RATE_LIMIT_MESSAGE);
   const gameId = gameIdSchema.safeParse(text(formData, "gameId"));
   if (!gameId.success) return invalidGame();
   const targetPrice = targetPriceSchema.safeParse(text(formData, "targetPrice"));

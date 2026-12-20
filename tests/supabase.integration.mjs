@@ -889,6 +889,11 @@ async function runIntegration() {
       expect(page.status === 200, `status ${page.status} ${page.location}`);
       expect(page.headers.getSetCookie().join("\n").includes("auth-token"), "no refreshed session cookie in the response");
       expect(page.body.includes(a.email), "page did not show the user after refresh");
+      // Session cookie flags (lib/supabase/config.ts): page scripts cannot read
+      // it, and cross-site form posts do not carry it. (Secure only on https.)
+      const written = page.headers.getSetCookie().filter((line) => line.includes("auth-token") && !/max-age=0/i.test(line));
+      expect(written.length > 0 && written.every((line) => /;\s*httponly/i.test(line) && /;\s*samesite=lax/i.test(line)),
+        `session cookie flags: ${written.map((line) => line.split(";").slice(1).join(";").trim()).join(" | ")}`);
       for (const line of page.headers.getSetCookie()) {
         const [pair] = line.split(";");
         const [k, ...v] = pair.split("=");

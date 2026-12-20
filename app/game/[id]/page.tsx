@@ -9,6 +9,9 @@
  * Each view also records today's best price in `price_snapshots`
  * (lib/priceHistory.ts), the source of real price history.
  *
+ * For search engines the page also carries JSON-LD (schema.org Product with
+ * the price range of the valid offers, lib/structuredData.ts).
+ *
  * Design: a large banner with the game's Steam artwork when one exists
  * (otherwise the small cover), the verdict as a "status", a savings receipt
  * for the best offer, and the store offers as a departure board.
@@ -24,6 +27,8 @@ import PriceSnapshotRecorder from "@/components/PriceSnapshotRecorder";
 import RarityLabel from "@/components/RarityLabel";
 import SavingsReceipt from "@/components/SavingsReceipt";
 import StateMessage from "@/components/StateMessage";
+import { gameJsonLd, toJsonLdScript } from "@/lib/structuredData";
+import { getSiteUrl } from "@/lib/supabase/config";
 import {
   dealRedirectUrl,
   getDealRatings,
@@ -123,6 +128,15 @@ export default async function GamePage({ params }: PageProps<"/game/[id]">) {
 
   return (
     <article className="flex flex-col gap-12">
+      {/* Structured data for search engines; data only, never executed. */}
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: toJsonLdScript(
+            gameJsonLd({ title: game.info.title, url: `${getSiteUrl()}/game/${loaded.id}`, image: game.info.thumb || null, offers }),
+          ),
+        }}
+      />
       <header className="flex flex-col gap-6">
         {heroUrl ? (
           // Wide Steam artwork with the title on top of a dark fade.

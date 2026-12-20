@@ -482,6 +482,26 @@ SEO notes: `/login` fails only "is-crawlable", because log-in pages are `noindex
 
 **NOT RUN:** logged-in pages at 360 and 768 px; a real screen reader; Safari / Firefox; Lighthouse on a deployed site.
 
+### 3.0.12 SEO and security additions, 2026-12-20
+
+Code changed after `candidate-2`: `app/sitemap.ts`, `app/robots.ts`, JSON-LD on game pages (`lib/structuredData.ts`), `htmlLimitedBots` and security headers (`next.config.ts`), rate limiting (`lib/rateLimit.ts`, `lib/requestLimits.ts`), session cookie flags (`lib/supabase/config.ts`). Decisions: DECISIONS.md.
+
+| Check | Result |
+|---|---|
+| `npm run lint`, `npm run typecheck` | PASS |
+| `npm test` | PASS: 136 tests (128 before + 5 JSON-LD + 3 rate limiter) |
+| `npm run build` | PASS; `/robots.txt` static, `/sitemap.xml` prerendered, revalidated every 10 min |
+| `curl /game/612`: `name="description"` before `</head>` | PASS (was after `</head>`, §3.0.11); also on `/` and `/login` |
+| JSON-LD on `/game/612` | PASS: `Product` + `AggregateOffer` USD, low 2.49, high 3.00, 4 offers (the page's valid offers); `<` escaped (unit test with a `</script>` title) |
+| `/robots.txt`, `/sitemap.xml` | PASS: disallows /account, /wishlist, /login, /signup, /search, /auth/; sitemap = home + 9 game pages from the top deals |
+| Response headers on `/` | PASS: CSP (no `'unsafe-eval'` in production), X-Frame-Options DENY, nosniff, Referrer-Policy, Permissions-Policy; no `X-Powered-By` |
+| Browser (in-app Chromium, production build): `/`, `/game/612`, `/login`, `/wishlist` logged out (→ login) | PASS: no console messages; all images loaded (home 23 images from 4 hosts, game page 5 from 2). Control: an `http:` image added by hand was blocked and reported in the console, so CSP violations do show up |
+| Log-in rate limit (11 submits within a minute, invalid email so Supabase is never called) | PASS: 1–10 field errors, 11th "Too many attempts in a short time…" |
+| Lighthouse 13.9.1 SEO (Edge headless, local production) | `/game/612` **100** (was 91), `/` 100 |
+| Integration test (disposable project), from a copy of the working tree because a `next dev` was already running in the project folder | PASS 44/44 twice; second run with a new S3 assertion: the refreshed session cookie is `HttpOnly` and `SameSite=Lax`; cleanup 0 rows |
+
+**NOT RUN:** logged-in wishlist page in the browser with the CSP (its covers use the same image hosts as the home page); wishlist rate limit end-to-end (unit-tested only); `Secure` cookie flag (needs an https site); a fresh GitHub clone of this revision.
+
 ### 3.1 Automated integration test (`npm run test:integration`)
 
 Since M9 (section 3.0) the test uses a disposable project, a private app and fixed fixture prices. It creates throwaway, already-confirmed users through the Admin API (no emails are sent; random passwords, never printed), runs the checks below, then deletes everything it created and counts leftovers.

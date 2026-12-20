@@ -21,7 +21,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { isTemporaryAuthError } from "./authErrors";
-import { getSupabaseConfig } from "./config";
+import { getSupabaseConfig, SESSION_COOKIE_OPTIONS } from "./config";
 
 /** Sent with every response that sets or deletes a session cookie. */
 export const NO_STORE = "private, no-cache, no-store, must-revalidate, max-age=0";
@@ -43,6 +43,7 @@ export async function updateSession(request: NextRequest): Promise<NextResponse>
   if (!config) return response; // auth not configured: let the page explain it
 
   const supabase = createServerClient(config.url, config.publishableKey, {
+    cookieOptions: SESSION_COOKIE_OPTIONS,
     cookies: {
       getAll() {
         return request.cookies.getAll();

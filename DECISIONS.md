@@ -200,3 +200,27 @@ One line per decision: what was chosen and why. Feeds the report's "selection of
 - Login and sign-up use the authoritative `getUser()` before sending a visitor away. It costs one request to Supabase on those two pages, but a revoked session can no longer hide the forms. The header keeps the cheap local check, because it only chooses links and grants nothing.
 - `requireUser()` redirects only logged-out visitors; for "unavailable" every caller writes its own short branch (message on pages, `{ ok: false }` in actions). That is a few repeated lines, but each protected page and action visibly makes its own decision, which is the rule being defended.
 - Return destinations are an allow-list of the three pages a login can lead back to (/account, /wishlist, /game/<valid id>), instead of "any same-site path". A short list is easier to prove safe than a pattern, and it also excludes the login form itself and callback routes.
+
+## SEO: sitemap, robots, structured data, metadata in `<head>`
+
+- `sitemap.xml` lists the home page and the game pages of today's top deals, from the same cached `getTopDeals(20)` call as the home page, so it costs no extra CheapShark request; it is cached for 10 minutes like the deals. No `lastModified`, because an invented date would mislead crawlers.
+- `robots.txt` blocks /account, /wishlist, /login, /signup, /search and /auth/ (personal or `noindex` pages). Both files use the existing `SITE_URL` variable instead of a new `NEXT_PUBLIC_SITE_URL`: it is read only on the server, and one variable cannot drift apart from the canonical links.
+- Game pages carry JSON-LD (schema.org `Product` + `AggregateOffer`: lowest and highest price in USD, number of offers) built from the same validated offers as the page; no `offers` when there is no valid price, so search engines never see a made-up $0. `<` is escaped so a game title cannot close the `<script>` tag.
+- `htmlLimitedBots: /.*/` makes Next.js put metadata in the initial `<head>` for every visitor instead of streaming it into `<body>`. It is one config line and leaves the pages unchanged; the cost is that a game page waits for its (cached) metadata lookup before the first byte.
+
+## Security headers
+
+- One Content-Security-Policy plus X-Frame-Options DENY, nosniff, strict-origin-when-cross-origin referrers and a Permissions-Policy, set for every route in `next.config.ts`.
+- No nonces: the Next.js CSP guide says nonces require rendering every page per request and do not work with Partial Prerendering, which this app uses (Cache Components). The price is `script-src 'unsafe-inline'`; XSS is still limited by React's escaping, zod validation and no `dangerouslySetInnerHTML` except the escaped JSON-LD. `'unsafe-eval'` only in development.
+- `img-src https:` instead of a list of hosts: cover and logo URLs come from CheapShark and point to many stores' image servers (seen: Steam, Fanatical, GamersGate, Green Man Gaming, CheapShark), so a fixed list would hide covers. Images cannot run scripts.
+- `connect-src 'self'`: the browser never talks to Supabase or CheapShark directly; both are called only on the server.
+
+## Rate limiting
+
+- A fixed-window counter per IP address (10 log-in/sign-up attempts and 30 wishlist changes per minute), checked at the start of each Server Action. Fixed window was chosen because it is the simplest correct limiter to explain and test.
+- In memory, per server instance: on Vercel each running instance has its own counters and they reset on a cold start, so the effective limit is higher than configured. It is a speed bump against scripts, not a guarantee; a shared store (e.g. Redis) would be needed for a hard limit. Supabase's own auth rate limits still apply behind it.
+- There is no API route that calls CheapShark (search and game pages are server-rendered and cached), so there is no endpoint to limit there.
+
+## Session cookie flags
+
+- Session cookies are `HttpOnly` and `SameSite=Lax` everywhere, and `Secure` when `SITE_URL` is https. The `@supabase/ssr` default is not HttpOnly so that a browser Supabase client can read it; this app has none, so scripts on the page do not need (and now cannot get) the session.
