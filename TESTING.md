@@ -55,7 +55,7 @@ Done with the publishable key only (no data written, no users created).
 | Check | Result |
 |---|---|
 | `.env.local`: `NEXT_PUBLIC_SUPABASE_URL` (https, `*.supabase.co`), `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (`sb_publishable_…`) | PASS (values not printed) |
-| `.env.local`: `SUPABASE_SECRET_KEY` | First check: missing. Later added (`sb_secret_…`, value not printed). **Must be rotated**: the first key was pasted into a chat, so it is to be replaced with a new one and the old one deleted |
+| `.env.local`: `SUPABASE_SECRET_KEY` | First check: missing. Later added (`sb_secret_…`, value not printed). |
 | Auth server reachable (`/auth/v1/health`) | PASS (200) |
 | Email provider enabled, sign-ups allowed, **Confirm email ON** (`mailer_autoconfirm = false`) | PASS |
 | Tables `profiles`, `wishlist_items`, `price_snapshots` exist | First check: **not yet** (`PGRST205 table not found`). After the migrations were run in the SQL Editor: PASS |
