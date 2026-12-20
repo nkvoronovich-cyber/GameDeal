@@ -521,6 +521,33 @@ Commit `5a59447` (the change in §3.0.12) pushed to `main`; Vercel built it for 
 
 **NOT RUN on the deployed site:** log-in, wishlist, target price and log-out; sign-up confirmation email link (needs the Supabase *URL Configuration* for the public address, set by the student, not checked here); `Secure` cookie flag; rate limits; Lighthouse.
 
+### 3.0.14 Bug fix: hydration error on Vercel (controlled experiment), 2026-12-20
+
+Change: `htmlLimitedBots: /.*/` removed from `next.config.ts` (back to the Next.js default list); nothing else changed. Working tree = `candidate-3` (`5a59447`) + this one change (+ documentation). Why this is the suspect: §3.0.13. The bug only showed on Vercel, so the deciding check is a Vercel deployment (steps below).
+
+Local results (Windows 11, Node 24.16, Next.js 16.5.3):
+
+| Check | Result |
+|---|---|
+| `npm run lint`, `npm run typecheck` | PASS |
+| `npm test` | PASS: 136/136 |
+| `npm run build` | PASS: 13/13 pages, same route table as §3.0.12 |
+| `npm run test:offline-app` (scratch copy, because a `next dev` was running in the project folder) | PASS 15/15 |
+| `npm run test:integration` (disposable project, same scratch copy) | PASS 44/44; cleanup 0 rows |
+| Browser console, local production build (`next start`): `/`, `/login`, `/signup`, `/game/340618`, `/search?q=hollow`, `/wishlist` logged out | PASS: no React errors (this was also clean before the fix, so it cannot prove the fix) |
+| Metadata position (`curl`, `next start`) | `/` and `/login`: in `<head>` for every user agent (their metadata is static). `/game/340618`: in `<head>` for Bingbot and facebookexternalhit; after `</head>` (streamed) for a Chrome user agent and Googlebot, i.e. as in §3.0.11 |
+| Headers, JSON-LD, robots.txt, sitemap.xml | Unchanged (PASS) |
+
+Expected and accepted: Lighthouse SEO on game pages back to 91 ("meta-description", §3.0.11); not re-run.
+
+**Vercel verification (to be filled in after the deploy):**
+
+| Check | Result |
+|---|---|
+| Preview deployment of the fix: browser console on `/`, `/login`, `/game/<id>` | NOT RUN |
+| Production after the merge: browser console on `/`, `/login`, `/game/<id>` | NOT RUN |
+| Production: canonical, robots.txt, sitemap.xml, headers as in §3.0.13 | NOT RUN |
+
 ### 3.1 Automated integration test (`npm run test:integration`)
 
 Since M9 (section 3.0) the test uses a disposable project, a private app and fixed fixture prices. It creates throwaway, already-confirmed users through the Admin API (no emails are sent; random passwords, never printed), runs the checks below, then deletes everything it created and counts leftovers.

@@ -53,12 +53,10 @@ const nextConfig: NextConfig = {
   partialPrefetching: true,
   // Do not announce the framework in every response.
   poweredByHeader: false,
-  // Metadata (title, description) in the initial <head> for every visitor,
-  // not streamed into <body> later. Next.js streams it by default and puts it
-  // in <head> only for "HTML-limited" bots; matching every user agent turns
-  // streaming off. Cost: the response waits for generateMetadata, which on
-  // game pages reuses the cached CheapShark lookup.
-  htmlLimitedBots: /.*/,
+  // htmlLimitedBots is left at the Next.js default on purpose: metadata is
+  // streamed for browsers and put in the initial <head> only for the bots on
+  // Next's list. The earlier override (/.*/, every user agent) was followed by
+  // React hydration errors on Vercel's cached pages (TESTING §3.0.13, §3.0.14).
   async headers() {
     return [{ source: "/(.*)", headers: securityHeaders }];
   },
