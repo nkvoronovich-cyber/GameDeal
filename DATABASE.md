@@ -8,6 +8,7 @@ Source of truth: the SQL files in `supabase/migrations/`, applied in file-name o
 | `20261220120100_create_wishlist_items.sql` | `wishlist_items` table, RLS policies |
 | `20261220120200_create_price_snapshots.sql` | `price_snapshots` table, RLS policy |
 | `20261220130000_narrow_privileges.sql` | Audit L2: column-level insert for wishlists, cover URL length limit, server role limited to snapshots |
+| `20261220140000_wishlist_limit_retry_safe.sql` | Audit M7: the limit trigger checks the owner first and treats a game already on the list as a retry |
 
 ## Security model: two layers
 
@@ -65,7 +66,12 @@ What each API role can really do after all four migrations, defaults and role in
 
 - **Grants:** `authenticated`: `select`, `delete`, `insert` on `game_id, title, thumb, target_price` only (L2), and `update` on `target_price` only. `anon`, `service_role`: nothing.
 - **Policies:** select/insert/update/delete only where `user_id = auth.uid()`. Update and insert also have `with check`, so a row can never be created for, or moved to, another user.
-- **Size limit:** trigger `wishlist_items_limit` (function `enforce_wishlist_limit`) refuses the 51st row of a user with `check_violation` and the message `wishlist_limit`. It is in the database because logged-in users can call the Data API directly with their own token and skip the app. An advisory lock per user stops two parallel inserts from both passing the count. It is `security definer` so it counts all of the user's rows, and `execute` is revoked from client roles.
+- **Size limit:** trigger `wishlist_items_limit` (function `enforce_wishlist_limit`) refuses the 51st distinct game of a user with `check_violation` and the message `wishlist_limit`. It is in the database because logged-in users can call the Data API directly with their own token and skip the app. It is `security definer` so it counts all of the user's rows, and `execute` is revoked from every API role. Since M7 it runs in this order:
+  1. **Owner first:** a row aimed at another user's list is refused with `42501` before anything is counted, so the answer never reveals whether someone else's list is full. (Since L2 clients cannot send `user_id` at all; this is a second line of defence.)
+  2. **One insert per user at a time:** `pg_advisory_xact_lock` on the user id, held until the transaction ends. A second parallel insert waits, then counts again with a fresh view of the committed rows.
+  3. **Retries are not new games:** if the game is already on the list, the trigger lets the insert continue and the unique constraint answers `23505` ("already there"), which the app shows as "Already on your wishlist." The existing row, including its target price, is unchanged. Before M7 a retry on a full list said "full".
+  4. **The count:** 50 or more rows → `wishlist_limit`.
+- **Isolation level:** the lock-then-count design is correct under **READ COMMITTED**, PostgreSQL's and PostgREST's default, because each statement inside the function sees rows committed before it started, including those of the transaction it waited for. Under REPEATABLE READ the count would use the snapshot from the start of the transaction and two parallel inserts could reach 51. `supabase/tests/privileges_report.sql` shows the server setting and any role or database override (`kind = setting`); there must be none.
 - **Who writes:** the Server Actions in `app/wishlist/actions.ts`, using the user's own session (publishable key + cookie), so the policies above apply. The title and cover are looked up from CheapShark on the server, not taken from the form.
 
 ### `price_snapshots`
@@ -125,3 +131,5 @@ Verified first in the disposable test project (TESTING.md §3.0.5). The app code
 6. **Smoke test** in the app (`npm run dev` with `.env.local`): log in, add a game to the wishlist, set a target price, remove it; open a game page (the server still records today's price snapshot).
 
 Rollback, if ever needed: a new forward migration that grants the removed rights back. Do not edit or delete applied migration files.
+
+**Then the M7 migration** (`20261220140000_wishlist_limit_retry_safe.sql`), also verified in the test project first: paste → Run → expect no error. It only replaces the trigger function's body; no data or rights change. Smoke test: on a game already on your wishlist, adding it again (e.g. from a second tab) says "Already on your wishlist."

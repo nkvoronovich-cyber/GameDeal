@@ -1,8 +1,12 @@
 /**
  * /login: email + password log-in.
  * `?next=/wishlist` says where to go afterwards (checked by safeNextPath to
- * prevent open redirects); `?error=confirm` means a confirmation link failed.
- * Users who are already logged in are sent straight on.
+ * prevent open redirects); `?error=confirm` means a confirmation link failed;
+ * `?signout=unconfirmed` means log-out worked on this device but Supabase did
+ * not confirm it (see logOutAction).
+ * Users who are already logged in are sent straight on. That decision uses
+ * the authoritative checkUser() (audit M1): with the cheap cookie check, a
+ * revoked session bounced between /login and /account forever.
  */
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -10,7 +14,7 @@ import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import LogInForm from "@/components/auth/LogInForm";
 import StateMessage from "@/components/StateMessage";
-import { getSessionEmail } from "@/lib/auth";
+import { checkUser } from "@/lib/auth";
 import { getSupabaseConfig } from "@/lib/supabase/config";
 import { firstValue, safeNextPath } from "@/lib/validation";
 
@@ -46,10 +50,22 @@ async function LogInContent({ searchParams }: Pick<PageProps<"/login">, "searchP
   if (!getSupabaseConfig()) {
     return <StateMessage kind="error" title="Accounts are not available: Supabase is not configured on this server." />;
   }
-  if ((await getSessionEmail()) !== null) redirect(next);
+  const auth = await checkUser();
+  if (auth.status === "logged-in") redirect(next);
 
   return (
     <>
+      {auth.status === "unavailable" && (
+        <StateMessage kind="error" title="The login service is not responding right now.">
+          You can still try to log in, but it may fail until the service is back. Please try again in a minute.
+        </StateMessage>
+      )}
+      {firstValue(params.signout) === "unconfirmed" && (
+        <StateMessage kind="error" title="You are logged out on this device, but we could not confirm the sign-out with the login service.">
+          Your session cookie was deleted from this browser. If you think someone copied your session, log in and out
+          again later, or change your password to end every session.
+        </StateMessage>
+      )}
       {firstValue(params.error) === "confirm" && (
         <StateMessage kind="error" title="That confirmation link is invalid or has expired.">
           Links can be used once and expire after a while. Try logging in; if your email is not confirmed yet, sign up

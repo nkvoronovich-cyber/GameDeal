@@ -29,10 +29,17 @@ export async function createClient() {
           for (const { name, value, options } of cookiesToSet) {
             cookieStore.set(name, value, options);
           }
-        } catch {
-          // Server Components are not allowed to set cookies. That is fine:
-          // proxy.ts refreshes the session cookies on every request before
-          // the page renders, so nothing is lost here.
+        } catch (error) {
+          // Server Components are not allowed to set cookies; Next.js then
+          // throws "Cookies can only be modified in a Server Action or Route
+          // Handler". That case is expected and harmless: proxy.ts already
+          // refreshed the session cookies before the page started rendering.
+          if (error instanceof Error && error.message.startsWith("Cookies can only be modified")) return;
+          // Anything else is a real failure (audit L1). Log only the error
+          // type, never cookie names or values, and fail the request so it
+          // is not silently treated as success.
+          console.error("Could not save the session cookies:", error instanceof Error ? error.name : typeof error);
+          throw new Error("Could not save your login session. Please try again.");
         }
       },
     },

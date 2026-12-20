@@ -91,7 +91,7 @@
  * like built-in Tailwind classes (with hover:, sm: and so on).
  */
 @utility btn {
-  @apply inline-flex min-h-12 items-center justify-center gap-2 border px-4 font-mono text-caption font-medium tracking-wider uppercase disabled:opacity-60;
+  @apply inline-flex min-h-12 items-center justify-center gap-2 border px-4 font-mono text-caption font-medium tracking-wider uppercase disabled:opacity-60 aria-disabled:opacity-60;
 }
 @utility btn-primary {
   @apply btn border-signal bg-signal text-board hover:border-ink hover:bg-ink;

@@ -5,7 +5,10 @@
 -- (service_role) can write price history. Since audit task L2 also: the
 -- database alone sets a wishlist row's id, owner and time; cover URLs are
 -- length-limited; and the server role can add price snapshots but not change
--- them or write users' data. Needs all four files in supabase/migrations/.
+-- them or write users' data. Since M7: at 50 games a retry of an existing
+-- game is "already there", and the limit trigger refuses other users' lists
+-- the same way whether they are short or full. Needs all files in
+-- supabase/migrations/.
 --
 -- How to run: in a DISPOSABLE Supabase project only (never the live one),
 -- paste the whole file into Dashboard → SQL Editor → Run.
@@ -116,6 +119,21 @@ begin
   exception when check_violation then
     raise notice 'PASS 4b: wishlist limit of 50 games enforced by the database';
   end;
+  -- Audit task M7: at 50, adding a game that is ALREADY on the list is a
+  -- retry, not a 51st game. The database must answer "already there"
+  -- (unique_violation), which the app treats as a harmless no-op.
+  begin
+    insert into public.wishlist_items (game_id, title) values ('612', 'LEGO Batman');
+    raise exception 'FAIL 12: re-adding an existing game was accepted twice';
+  exception
+    when unique_violation then
+      if (select target_price from public.wishlist_items where game_id = '612') <> 1.50 then
+        raise exception 'FAIL 12: the retry changed the existing target price';
+      end if;
+      raise notice 'PASS 12: at 50, re-adding an existing game is "already on the list" and keeps its target';
+    when check_violation then
+      raise exception 'FAIL 12: re-adding an existing game at 50 was reported as "wishlist full"';
+  end;
   delete from public.wishlist_items where title like 'Filler %';
 end $$;
 
@@ -224,6 +242,41 @@ begin
     raise notice 'PASS 6: logged-in users cannot update or delete price history';
   end;
 end $$;
+
+-- Audit task M7: the limit trigger counts a list only for its owner.
+-- Clients cannot send user_id at all since L2 (column grant), so this tests
+-- the trigger itself: as the table owner (no grant or RLS in the way), with
+-- Bob's identity, aimed at Alice's list, empty and full. Both must give the
+-- same "not yours" answer, so nobody can learn whether a list is full.
+reset role;
+do $$
+begin
+  begin
+    insert into public.wishlist_items (user_id, game_id, title)
+    values ('11111111-1111-4111-8111-111111111111', '620', 'Bob aims at Alice (her list is short)');
+    raise exception 'FAIL 13: the trigger let Bob add to Alice''s short list';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- Fill Alice's list to 50 as herself.
+  perform set_config('request.jwt.claims', '{"sub": "11111111-1111-4111-8111-111111111111", "role": "authenticated"}', true);
+  insert into public.wishlist_items (game_id, title)
+  select (3000 + n)::text, 'Owner filler ' || n from generate_series(1, 49) as n;
+  perform set_config('request.jwt.claims', '{"sub": "22222222-2222-4222-8222-222222222222", "role": "authenticated"}', true);
+
+  begin
+    insert into public.wishlist_items (user_id, game_id, title)
+    values ('11111111-1111-4111-8111-111111111111', '621', 'Bob aims at Alice (her list is full)');
+    raise exception 'FAIL 13: the trigger let Bob add to Alice''s full list';
+  exception
+    when insufficient_privilege then null;
+    when check_violation then
+      raise exception 'FAIL 13: Bob learned that Alice''s list is full (limit message instead of "not yours")';
+  end;
+  delete from public.wishlist_items where title like 'Owner filler %';
+  raise notice 'PASS 13: the limit trigger refuses another user''s list the same way, short or full';
+end $$;
+set local role authenticated;
 
 -- ------------------------------------------------- as anonymous visitor ---
 set local role anon;

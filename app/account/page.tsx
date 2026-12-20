@@ -9,7 +9,7 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import LogOutButton from "@/components/auth/LogOutButton";
 import StateMessage from "@/components/StateMessage";
-import { requireUser } from "@/lib/auth";
+import { AUTH_UNAVAILABLE_MESSAGE, requireUser } from "@/lib/auth";
 import { formatDate } from "@/lib/format";
 import { createClient } from "@/lib/supabase/server";
 
@@ -35,7 +35,9 @@ export default function AccountPage() {
 }
 
 async function AccountDetails() {
-  const user = await requireUser("/account");
+  const auth = await requireUser("/account");
+  if (auth.status === "unavailable") return <StateMessage kind="error" title={AUTH_UNAVAILABLE_MESSAGE} />;
+  const user = auth.user;
   const supabase = await createClient();
   const { data: profile, error } = await supabase
     .from("profiles")

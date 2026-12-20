@@ -9,10 +9,13 @@
  *    exchangeCodeForSession(). Only works in the same browser that signed up,
  *    because it needs a secret "code verifier" cookie set at sign-up.
  * On success the user is logged in (session cookies set) and redirected.
+ * Next.js copies the cookies set through cookies() onto the redirect; the
+ * response is marked private/no-store so no cache can keep it (audit L1).
  */
 import { type NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getSupabaseConfig } from "@/lib/supabase/config";
+import { NO_STORE } from "@/lib/supabase/proxy";
 import { createClient } from "@/lib/supabase/server";
 import { safeNextPath } from "@/lib/validation";
 
@@ -24,7 +27,7 @@ export async function GET(request: NextRequest) {
   const next = safeNextPath(params.get("next"));
   const failure = new URL("/login?error=confirm", request.url);
 
-  if (!getSupabaseConfig()) return NextResponse.redirect(failure);
+  if (!getSupabaseConfig()) return noStore(NextResponse.redirect(failure));
 
   const supabase = await createClient();
   const tokenHash = tokenSchema.safeParse(params.get("token_hash"));
@@ -40,5 +43,10 @@ export async function GET(request: NextRequest) {
     confirmed = !error;
   }
 
-  return NextResponse.redirect(confirmed ? new URL(next, request.url) : failure);
+  return noStore(NextResponse.redirect(confirmed ? new URL(next, request.url) : failure));
+}
+
+function noStore(response: NextResponse): NextResponse {
+  response.headers.set("Cache-Control", NO_STORE);
+  return response;
 }

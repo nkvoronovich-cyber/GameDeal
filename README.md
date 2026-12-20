@@ -59,6 +59,7 @@ Step-by-step dashboard clicks are in [`TESTING.md` §2](TESTING.md). In short:
    2. `20261220120100_create_wishlist_items.sql`
    3. `20261220120200_create_price_snapshots.sql`
    4. `20261220130000_narrow_privileges.sql`
+   5. `20261220140000_wishlist_limit_retry_safe.sql`
 2. **Email sign-in:** Authentication → Sign In / Providers → Email: provider ON, **Confirm email ON**, minimum password length 8.
 3. **Origins (URL configuration):** Authentication → URL Configuration:
    - Site URL = the same value as `SITE_URL` (`http://localhost:3000` locally);

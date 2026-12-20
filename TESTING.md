@@ -327,7 +327,111 @@ Also run: fresh workspace (`npm ci`, no env files) lint, typegen + tsc, 100 unit
 | `npm run build` (4) | PASS, 11/11 pages |
 | `npm start` demo (4, 6): `/`, `/search?q=portal`, `/game/612`, `/login`, `/signup`, `/wishlist` | PASS: all HTTP 200, one `<h1>` each, live prices shown; login and wishlist say "Accounts are not available: Supabase is not configured on this server", as section 6 states |
 
-**NOT RUN (owner steps):** the real *candidate* check needs a commit: after the owner commits (including the four new files) and tags it, the tagged revision is cloned into a new folder and sections 2–5 are repeated, with the tag and commit id recorded here. The *closeout* (public URL, deployed revision = tested revision, final evidence from M3, M8, M10, M11) comes at the end of the plan (P5).
+**Candidate `candidate-1`, 2026-12-20.** The owner committed and tagged it; commit `326f81387b7e6704fd312ce40fa31582bf3af059` ("fix: snapshot timing, partial lookup failures, strict BUY rule, narrowed DB privileges; reproducible setup docs"), 28 files including the four new ones, no attribution lines. The tag and `main` on GitHub point to the same commit. Cloned **from GitHub** at the tag into an empty folder (no `node_modules`, `.next` or private env files), then README sections 2–5:
+
+| Step | Result |
+|---|---|
+| `npm ci` | PASS, 368 packages |
+| `cp .env.example .env.local` (Supabase values empty) | done |
+| `npm run lint` | PASS |
+| `npm run typecheck` | PASS |
+| `npm test` | PASS, 100/100 |
+| `npm run build` | PASS, 11/11 pages |
+| `npm start`: `/`, `/search?q=portal`, `/game/612`, `/login`, `/signup`, `/wishlist` | PASS: all HTTP 200, one `<h1>` each |
+
+Not covered by this check: features that need Supabase (sign-up, wishlist, price history) were verified separately against the disposable project (sections 3.0–3.0.5), not from this clone. The *closeout* (public URL, deployed revision = tested revision, final evidence from M3, M8, M10, M11) comes at the end of the plan (P5).
+
+### 3.0.7 Wishlist limit: safe retries and owner-only counting (audit task M7), 2026-12-20
+
+**Before:** the limit trigger counted before anything else. A game already on a full list was answered "list full" (the app showed "Your wishlist is full") instead of "already there"; two parallel adds of the same game at 49 gave one success and one "full". The trigger also counted whatever list `user_id` named, without checking it was the caller's.
+**Now** (forward migration `20261220140000_wishlist_limit_retry_safe.sql`): owner check → per-user lock (unchanged) → "already on the list?" → count. The add action answers a duplicate with "Already on your wishlist." (success).
+
+Local engine (PGlite, section 1.2; one connection, so no parallel transactions here):
+
+| Check (`rls_check.sql`) | Before M7 | After |
+|---|---|---|
+| PASS 12: at 50, re-adding an existing game → `unique_violation`, target kept | FAIL 12 "re-adding an existing game at 50 was reported as 'wishlist full'" | PASS |
+| PASS 13: the trigger refuses another user's list the same way, short or full (as table owner with Bob's identity, so only the trigger is tested) | FAIL 13 "the trigger let Bob add to Alice's short list" | PASS |
+| All other checks (1–11, 4b) | PASS | PASS, 23 PASS lines in each of the 4 setups (legacy / no default privileges, with / without test setup) |
+| Function grants after `create or replace` | none for API roles | still none (report) |
+| Report row `setting` (isolation level) | | `read committed`; a role override is listed when present (checked with a scratch override) |
+
+Hosted test project, `npm run test:integration`. Parallel requests are separate HTTP requests, each its own database transaction under PostgREST's default isolation (READ COMMITTED):
+
+| Check | Before (old trigger in the test project) | After |
+|---|---|---|
+| M7a 49 games + two different games in parallel: one added, one "full", 50 rows (10 rounds) | PASS 10/10 (the lock already works) | PASS 10/10 (both runs) |
+| M7b a parallel request that fails and rolls back leaves nothing; the other is added (5 rounds) | PASS 5/5 | PASS 5/5 (both runs) |
+| M7c the same game twice in parallel at 49: one row | FAIL: answers `23514/ok` (the loser was told "full") | PASS (both runs) |
+| M7d full list, real add form: existing game → "Already on your wishlist." with target kept; new game → "Your wishlist is full (50 games)" | FAIL: no "already" message | PASS (both runs) |
+| M7e another user's list (A: 5 games, D: 50) refused identically | PASS (`permission denied`, the L2 column grant) | PASS (`permission denied`) |
+| I1–I3 two-user policy checks | PASS | PASS |
+| Whole run | 34 passed, 3 failed (M7c, M7d, and H3 because the M7 block first opened Glitch's page; the block now runs after H3) | **44 passed, 0 failed, twice** (with the M6, L1 and M1 checks; cleanup verified: 0 test rows left) |
+
+The "after" column was run on 2026-12-20 after the owner applied `supabase/migrations/20261220140000_wishlist_limit_retry_safe.sql` in the test project (SQL Editor; check query `m7_applied = true`). The live project is not migrated yet (DATABASE.md). **Not done in this task:** two transactions held open side by side on direct database connections (showing the second one waiting on the lock). That needs a direct Postgres connection string for the test project and a Postgres client package, neither of which is set up; the parallel-request rounds above are the evidence instead.
+
+Also run: fresh workspace (`npm ci`, no env files) lint, typecheck, 100 unit tests, build: PASS. `npm run test:offline-app`: 15/15.
+
+### 3.0.8 Wishlist feedback that follows the last action (audit task M6), 2026-12-20
+
+**Before:** the game page's Add/Remove control picked its message from whichever button was on screen, showed errors only, kept an old error visible while a retry was running, and rebuilt the button when it flipped, so keyboard focus fell back to the page. The wishlist page's error area was only inserted after a failure, so screen readers could miss the first one.
+**Now:** every action result carries the server time it was produced (`lib/actionFeedback.ts`, unit-tested), and the control shows the newest result, success or error. While a request runs the message is cleared and the button says "Adding…" / "Removing…". The button keeps the same DOM element in both states and uses `aria-disabled` (a really `disabled` button loses focus) plus an `onSubmit` guard against double presses. All three wishlist forms have an always-present `role="status"` message area.
+
+Browser check, in-app browser, `next dev` against the disposable project, one throwaway user (list filled to 50 by a helper, cleaned up afterwards: "cleanup ok=true deletedUsers=1"). "Focus" is where keyboard focus was after the result arrived; "announced" counts changes of the status area.
+
+| Step | Before | After |
+|---|---|---|
+| 1. Add on a full list (50) | "Your wishlist is full (50 games)…", Add still offered; focus lost (BODY) | same message, Add still offered, announced once; **focus stays on the button** |
+| 2. One game removed elsewhere, Add again | added, button flips to Remove; **no message** at all; focus lost | "Added to your wishlist." announced once; focus stays on the (same) button |
+| 3. Remove with a tampered game id | "This game could not be found."; still on the list | same, still on the list (checked in the database) |
+| 4. Retry Remove with the real id | old error stays visible while pending | while pending: "Removing…", message empty; then "Removed from your wishlist.", button flips, focus stays |
+| Double press on Add (2 clicks 50 ms apart) | — | one result only ("Added to your wishlist."); a second request would have answered "Already on your wishlist." |
+| Reload after step 4 | — | Add shown, no leftover message; database agrees (not on the list) |
+| Real keyboard: Enter on the focused Add button | — | added; focus on "Remove"; "Added to your wishlist." |
+| Wishlist page: Remove with a tampered id | (not checked before) | own error under that game, game stays, focus stays on Remove |
+| Wishlist page: Save target 11.50 | (not checked before) | "Saving…" while pending, then "Target price saved.", focus stays on Save, database 11.5 |
+
+Not explained: in the "before" run, one retry after a tampered remove showed neither a change nor an error; the next press worked. It did not happen again after the change, but the cause (most likely my own DOM edit racing a pending action) was not proven. **NOT RUN:** a real screen reader (NVDA / VoiceOver); the announcement count above comes from watching the status area's content. Without JavaScript the forms still post normally (integration checks M1–M3 and M7d use the no-JS path).
+
+### 3.0.9 Session cookies through redirects, honest logout (audit task L1), 2026-12-20
+
+**Before:** when a session could not be refreshed (for example it was revoked), Supabase deleted the dead cookie on the normal response, but the proxy then built a fresh redirect to /login **without** those deletions, so the browser kept sending the broken session. Deleting responses had no `Cache-Control`. Log out ignored Supabase's answer. The server Supabase client silently swallowed every cookie-write error, not only the expected one in Server Components.
+**Now:** the proxy copies every cookie change and a `private, no-store` header onto whatever it returns, including the login redirect; the confirm route is `no-store` too. Log out always ends the session on this device and, if Supabase does not confirm the server-side sign-out, lands on `/login?signout=unconfirmed` with a notice that says exactly that. Only Next's "Cookies can only be modified…" error is ignored; any other cookie-write failure is logged by type only and fails the request.
+
+Hosted test project, `npm run test:integration`. For L1c the app talks to Supabase through a local forwarding proxy that answers 503 for `/auth/v1/logout` (`tests/integration/authProxy.mjs`).
+
+| Check | Before (old code, same tests) | After |
+|---|---|---|
+| L1a revoked session on /wishlist: redirect to /login also deletes the dead cookie; private, no-store | FAIL: "the redirect does not delete the dead session cookie" | PASS (cookie deleted; `private, no-cache, no-store, must-revalidate, max-age=0`) |
+| L1b log out through the app's own form: 303 to /, cookie deleted, old cookie shows no account | PASS (control) | PASS |
+| L1c Supabase logout answers 503: still logged out here; page says remote sign-out unconfirmed | FAIL: lands on / with no notice | PASS (303 → /login?signout=unconfirmed) |
+| L1d confirm route answers private + no-store (failure path) | FAIL: no Cache-Control | PASS |
+| S3 (expired token refreshed), L1 (client logout) | PASS | PASS |
+| Whole run | 36 passed, 5 failed (L1a, L1c, L1d + M7c, M7d) | 39 passed, 2 failed (M7c, M7d: waiting for the M7 migration, section 3.0.7); after the migration 44/44, twice |
+
+**NOT RUN:** the success path of /auth/confirm (it needs a real confirmation token; only the failure path was requested). An unexpected cookie-write failure was checked by reading the code, not by a test: forcing `cookies().set` to fail inside a running Next server would need a test-only hook in production code.
+
+### 3.0.10 Authoritative session checks and safe return paths (audit task M1), 2026-12-20
+
+**Before:** /login and /signup decided "already logged in" from the cookie alone (`getClaims`, a local signature check), while protected pages asked the Auth server (`getUser`). A revoked session therefore bounced /login → /account → /login forever, and so did every protected page whenever Supabase was unreachable, because "no answer" was treated as "logged out". Return destinations allowed any same-site path, including /login, /signup and /auth/confirm.
+**Now:** `lib/auth.ts` answers logged-in / logged-out / **unavailable** (`lib/supabase/authErrors.ts` tells an outage from a rejected session; unit-tested). Login and sign-up skip their forms only for a session the server confirmed. Protected pages, the game-page button and each of the three wishlist actions handle "unavailable" with a "try again" message instead of a redirect, and keep the session. The proxy does not send anyone to /login when Supabase could not be reached. `safeNextPath` accepts only /account, /wishlist and /game/<valid id>. The header still uses the cheap cookie check, but only to choose which links to show.
+
+Hosted test project, `npm run test:integration`. M1c uses the local forwarding proxy, answering 503 for `/auth/v1/user` and `/auth/v1/token` (an outage; signatures still verify, as they do locally in a real outage).
+
+| Check | Before (old code, same tests) | After |
+|---|---|---|
+| M1a revoked session (refresh token revoked, access token still valid): /login and /signup show their forms; /account ends at the login form without the email; the add action saves nothing | FAIL: "/login loops: /login → /account → /login?next=%2Faccount → /account → …" | PASS (/login shows the form at once; /account → /login?next=%2Faccount; add refused, HTTP 303) |
+| M1b valid user: `/login?next=` /wishlist and /game/<id> lead there; /login, /signup, /auth/confirm?code=x, https://evil.example/ and //evil.example lead to /account; a logged-out visitor gets the sign-up form | PASS (control: the old code also ended on /account, by a second redirect) | PASS (7 destinations) |
+| M1c outage: /account, /wishlist and /login say "not responding" with no loop, no email, no session cookie deleted; the add action answers "not responding" and saves nothing | FAIL: all three pages loop; the add action redirects to /login | PASS |
+| Whole run | 37 passed, 7 failed (M1a, M1c, L1a, L1c, L1d + M7c, M7d) | 42 passed, 2 failed (M7c, M7d: waiting for the M7 migration); after the migration 44/44, twice |
+
+Unit tests (`tests/validation.test.ts`, `tests/authErrors.test.ts`): the new return-path cases run against the **old** `safeNextPath` fail 12 of 52 (it accepted "/", "/login", "/signup", "/login?next=/wishlist", "/auth/confirm…", "/api/anything", "/search?q=x", "/game/012", "/game/abc", "/game/612/extra", "/wishlist?x=1"); with the new one all pass.
+
+Independent checks are unchanged and still tested: P1 (proxy), S1/I4/I5 (pages), M1a (a revoked session is refused by the action even though the cookie's signature is valid), I1–I3 and M7e (the database refuses other users' rows whatever the app does).
+
+**NOT RUN:** an outage in which the signing keys (JWKS) cannot be fetched either. The proxy would then treat the visitor like the outage above (no redirect) and the page would show "not responding"; this follows from the code but was not simulated.
+
+Also run for M6, L1 and M1 together: fresh workspace (tracked + new files only, no env files, `npm ci`) lint, typecheck, 128 unit tests, build: PASS. `npm run test:offline-app`: 15/15.
 
 ### 3.1 Automated integration test (`npm run test:integration`)
 

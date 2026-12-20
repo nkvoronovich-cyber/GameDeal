@@ -168,3 +168,35 @@ One line per decision: what was chosen and why. Feeds the report's "selection of
 - The submitted version is marked with a git tag, because a tag names one exact commit forever, while a branch moves.
 - Machine-specific files (`.claude/launch.json`, `.claude/settings.local.json`, `.vscode/`) are git-ignored; the shared `.claude/settings.json` (it blocks AI tools from committing or pushing) stays tracked.
 - Every handover lists new untracked files, because a commit with only the changed files compiled nowhere but here: it lacked `lib/snapshotPolicy.ts` and lost 6 unit tests without any test failing.
+
+## Wishlist limit: safe retries and owner-only counting (audit task M7)
+
+- The 50-game limit stays in the database trigger with its per-user advisory lock: tests with parallel requests (10 rounds, plus 5 with a rolled-back request) found no way past it, so the serialization was not changed.
+- A game that is already on the list is checked before the count, so a retry (double click, second tab, network retry) on a full list is answered "already there" by the unique constraint instead of "list full". The app shows "Already on your wishlist." and treats it as success; the existing row and its target are untouched.
+- The trigger is `security definer` and can count any list, so it first checks that the row is for the caller's own list and otherwise refuses with the same error code as RLS. Without that, "full" versus "not allowed" would reveal whether another user's list is full. Since L2 the column grant already stops this; the trigger check is defence in depth.
+- The design relies on READ COMMITTED (the default): after waiting for the lock, the count sees the other transaction's committed row. The read-only privilege report now lists the isolation setting and any override, so a change would be visible.
+- Changes go in a new migration with `create or replace function`, which keeps the function's existing (revoked) grants and leaves the trigger and the earlier migration files unchanged.
+
+## Wishlist feedback that follows the last action (audit task M6)
+
+- Each Server Action result carries the time the server produced it, and a control with two forms shows the newest one. Choosing the message by which button is visible guessed wrong after a flip; a timestamp needs no extra state and still works when the page is re-rendered by the server.
+- Success is announced as well as failure ("Added to your wishlist."), because a screen-reader user otherwise hears nothing when a press works.
+- Message areas are always rendered with `role="status"`: a live region that appears together with its first message is often not announced.
+- Busy buttons use `aria-disabled` plus an `onSubmit` guard instead of `disabled`: a browser moves keyboard focus away from a button the moment it becomes disabled.
+- The Add/Remove button stays the first element in its form in both states (the "On your wishlist" label is moved visually with CSS `order-first`), so React keeps the same DOM node and focus survives the flip.
+
+## Session cookies through redirects, honest logout (audit task L1)
+
+- The proxy collects every cookie change and copies it onto the response it finally returns, including the login redirect. A redirect is a new response object; without the copy it silently dropped the deletion of a dead session.
+- Every response that changes a session cookie gets `Cache-Control: private, no-store` from our code, because Supabase adds it only when it writes a session, not when it deletes one.
+- Log out is treated as two outcomes: local (delete this browser's cookies, always done) and remote (Supabase revokes the refresh token, can fail). On a remote failure the user is told the truth on the login page instead of a silent success.
+- Only the expected cookie error in Server Components ("Cookies can only be modified…") is ignored; other cookie-write failures are logged by error type only (never cookie values) and fail the request.
+- Failure cases are tested with a small local forwarding proxy in front of the disposable Supabase project, instead of mocking Supabase inside the app: the app code under test is unchanged and the real Supabase answers every other call.
+
+## Authoritative session checks and safe return paths (audit task M1)
+
+- Auth checks have three answers, not two: logged in, logged out, and "Supabase did not answer". Treating an outage as "logged out" sent users to /login, which saw the cookie and sent them back: a redirect loop, and a reason to destroy a session that was fine.
+- Outage vs. rejection is decided by supabase-js's error class and HTTP status (network error, 5xx, 429 = outage; 400/401/403 = rejected) in one small pure function, so the rule is unit-tested and the same in the proxy and the pages.
+- Login and sign-up use the authoritative `getUser()` before sending a visitor away. It costs one request to Supabase on those two pages, but a revoked session can no longer hide the forms. The header keeps the cheap local check, because it only chooses links and grants nothing.
+- `requireUser()` redirects only logged-out visitors; for "unavailable" every caller writes its own short branch (message on pages, `{ ok: false }` in actions). That is a few repeated lines, but each protected page and action visibly makes its own decision, which is the rule being defended.
+- Return destinations are an allow-list of the three pages a login can lead back to (/account, /wishlist, /game/<valid id>), instead of "any same-site path". A short list is easier to prove safe than a pattern, and it also excludes the login form itself and callback routes.

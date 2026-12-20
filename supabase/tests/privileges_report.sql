@@ -14,6 +14,9 @@
 --   function   who may call the two trigger functions directly
 --   schema     who may use or create objects in the public schema
 --   default    rights that NEW tables in public will get automatically
+--   setting    the transaction isolation level, and any role or database
+--              override of it (the wishlist limit relies on READ COMMITTED,
+--              see DATABASE.md, audit task M7)
 -- An empty "privileges" cell means: none.
 
 with
@@ -89,6 +92,21 @@ default_level as (
     and (d.defaclnamespace = 0 or d.defaclnamespace = 'public'::regnamespace)
     and (a.grantee = 0 or pg_get_userbyid(a.grantee) in (select role from api_roles))
   group by a.grantee, d.defaclrole
+),
+
+setting_level as (
+  select 8 as sort, 'setting' as kind, null::text as role,
+         'default_transaction_isolation (server setting)' as object,
+         (select reset_val from pg_settings where name = 'default_transaction_isolation') as privileges
+  union all
+  select 8, 'setting', coalesce(r.rolname::text, 'every role'),
+         'default_transaction_isolation override'
+           || case when s.setdatabase = 0 then '' else ' in database ' || (select datname from pg_database where oid = s.setdatabase) end,
+         split_part(cfg, '=', 2)
+  from pg_db_role_setting s
+  left join pg_roles r on r.oid = s.setrole
+  cross join lateral unnest(s.setconfig) as cfg
+  where cfg like 'default_transaction_isolation=%'
 )
 
 select kind, role, object, coalesce(privileges, '') as privileges
@@ -100,5 +118,6 @@ from (
   union all select * from function_level
   union all select * from schema_level
   union all select * from default_level
+  union all select * from setting_level
 ) report
 order by sort, role nulls first, object;

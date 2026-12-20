@@ -23,7 +23,7 @@ import ListSkeleton from "@/components/ListSkeleton";
 import StateMessage from "@/components/StateMessage";
 import RemoveButton from "@/components/wishlist/RemoveButton";
 import TargetPriceForm from "@/components/wishlist/TargetPriceForm";
-import { requireUser } from "@/lib/auth";
+import { AUTH_UNAVAILABLE_MESSAGE, requireUser } from "@/lib/auth";
 import { getGamesByIds, getStoreIndexOrEmpty, storeNameOf, type GameDetails, type GamesLookup, type Store } from "@/lib/cheapshark";
 import { isTargetReached } from "@/lib/dealLogic";
 import { formatPrice } from "@/lib/format";
@@ -48,7 +48,9 @@ export default function WishlistPage() {
 type Item = { id: string; game_id: string; title: string; thumb: string | null; target_price: number | null };
 
 async function WishlistItems() {
-  const user = await requireUser("/wishlist");
+  const auth = await requireUser("/wishlist");
+  if (auth.status === "unavailable") return <StateMessage kind="error" title={AUTH_UNAVAILABLE_MESSAGE} />;
+  const user = auth.user;
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("wishlist_items")

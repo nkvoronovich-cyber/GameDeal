@@ -63,12 +63,17 @@ describe("logInSchema", () => {
   });
 });
 
-describe("safeNextPath (open-redirect protection)", () => {
-  it("keeps same-site paths", () => {
+describe("safeNextPath (only pages a login can return to)", () => {
+  it("keeps account, wishlist and a valid game page", () => {
+    assert.equal(safeNextPath("/account"), "/account");
     assert.equal(safeNextPath("/wishlist"), "/wishlist");
     assert.equal(safeNextPath("/game/612"), "/game/612");
   });
-  for (const bad of ["https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", "wishlist", "", null, undefined]) {
+  const external = ["https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)"];
+  const selfReferential = ["/login", "/signup", "/login?next=/wishlist"]; // would land on a form again
+  const callbacks = ["/auth/confirm", "/auth/confirm?code=x&next=/wishlist", "/api/anything"];
+  const otherwiseInvalid = ["wishlist", "/", "/search?q=x", "/game/012", "/game/abc", "/game/612/extra", "/wishlist?x=1", "/account#top", "", null, undefined];
+  for (const bad of [...external, ...selfReferential, ...callbacks, ...otherwiseInvalid]) {
     it(`replaces ${JSON.stringify(bad)} with the fallback`, () => assert.equal(safeNextPath(bad), "/account"));
   }
 });

@@ -16,7 +16,13 @@ export default function TargetPriceForm({ gameId, title, targetPrice }: { gameId
   const messageId = `${inputId}-message`;
 
   return (
-    <form action={formAction} className="flex flex-col gap-2">
+    <form
+      action={formAction}
+      onSubmit={(event) => {
+        if (pending) event.preventDefault(); // aria-disabled (not disabled) keeps focus on Save
+      }}
+      className="flex flex-col gap-2"
+    >
       <input type="hidden" name="gameId" value={gameId} />
       <label htmlFor={inputId} className="label-caps">
         Target price (USD)<span className="sr-only"> for {title}</span>
@@ -31,19 +37,20 @@ export default function TargetPriceForm({ gameId, title, targetPrice }: { gameId
           placeholder="e.g. 9.99"
           defaultValue={targetPrice === null ? "" : targetPrice.toFixed(2)}
           aria-describedby={messageId}
-          aria-invalid={state.ok ? undefined : true}
+          aria-invalid={!pending && !state.ok ? true : undefined}
           className="field w-28 font-mono tabular-nums"
         />
         <button
           type="submit"
-          disabled={pending}
+          aria-disabled={pending}
           className="btn-secondary"
         >
           {pending ? "Saving…" : "Save"}
         </button>
       </div>
-      <p id={messageId} aria-live="polite" className={`text-caption ${state.ok ? "text-muted" : "text-danger"}`}>
-        {state.message ?? ""}
+      {/* Cleared while saving, so an old error never stands next to a new attempt (audit M6). */}
+      <p id={messageId} role="status" aria-live="polite" className={`text-caption ${state.ok ? "text-muted" : "text-danger"}`}>
+        {pending ? "" : (state.message ?? "")}
       </p>
     </form>
   );

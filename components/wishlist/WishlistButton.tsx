@@ -5,16 +5,19 @@
  * brings them back to this game afterwards.
  */
 import Link from "next/link";
-import { getCurrentUser } from "@/lib/auth";
+import { checkUser } from "@/lib/auth";
 import { getSupabaseConfig } from "@/lib/supabase/config";
 import { createClient } from "@/lib/supabase/server";
 import WishlistToggle from "./WishlistToggle";
 
 export default async function WishlistButton({ gameId }: { gameId: string }) {
-  const user = await getCurrentUser();
+  const auth = await checkUser();
   if (!getSupabaseConfig()) return null; // accounts switched off: hide the feature
 
-  if (!user) {
+  if (auth.status === "unavailable") {
+    return <p className="text-caption text-danger">Wishlist is unavailable right now: the login service is not responding.</p>;
+  }
+  if (auth.status === "logged-out") {
     return (
       <p className="text-muted">
         <Link href={`/login?next=/game/${gameId}`} className="link">
@@ -29,7 +32,7 @@ export default async function WishlistButton({ gameId }: { gameId: string }) {
   const { data, error } = await supabase
     .from("wishlist_items")
     .select("id")
-    .eq("user_id", user.id)
+    .eq("user_id", auth.user.id)
     .eq("game_id", gameId)
     .maybeSingle();
 

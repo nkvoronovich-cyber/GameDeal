@@ -12,6 +12,7 @@
  * - Forms work even before JavaScript has loaded (progressive enhancement).
  * All input is validated with zod before it is sent to Supabase.
  */
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getSiteUrl, getSupabaseConfig } from "@/lib/supabase/config";
@@ -115,11 +116,31 @@ export async function logInAction(_previous: AuthFormState, formData: FormData):
   redirect(safeNextPath(text(formData, "next")));
 }
 
+/**
+ * Log out has two parts with different owners (audit task L1):
+ * 1. Local: delete this browser's session cookies. We control this, so it
+ *    always happens, even when Supabase cannot be reached.
+ * 2. Remote: ask Supabase to revoke the session's refresh token, so a copied
+ *    cookie stops working too. This needs the network and can fail.
+ * If part 2 fails, the user is told honestly: logged out here, but the
+ * server-side sign-out was not confirmed.
+ * "local" scope = this device only; the user's other devices stay logged in.
+ */
 export async function logOutAction(): Promise<void> {
+  let remoteConfirmed = true;
   if (getSupabaseConfig()) {
     const supabase = await createClient();
-    // "local" ends the session on this device only; other devices stay logged in.
-    await supabase.auth.signOut({ scope: "local" });
+    // supabase-js deletes the local session first, then calls Supabase.
+    const { error } = await supabase.auth.signOut({ scope: "local" });
+    if (error) {
+      remoteConfirmed = false;
+      console.error("Log out: Supabase did not confirm the sign-out", error.status ?? error.name);
+      // Make sure part 1 happened whatever the reason for the error.
+      const cookieStore = await cookies();
+      for (const { name } of cookieStore.getAll()) {
+        if (name.startsWith("sb-") && name.includes("auth-token")) cookieStore.delete(name);
+      }
+    }
   }
-  redirect("/");
+  redirect(remoteConfirmed ? "/" : "/login?signout=unconfirmed");
 }

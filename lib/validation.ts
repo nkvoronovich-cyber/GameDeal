@@ -91,17 +91,22 @@ export const targetPriceSchema = z
 
 /**
  * Where to send the user after logging in (`?next=/wishlist`).
- * Only same-site paths are allowed: "/x" yes, "//evil.com" or
- * "https://evil.com" no. Otherwise an attacker could craft a login link
- * that redirects to their site after login (an "open redirect").
+ * Only the pages a login can lead back to are allowed (audit M1): /account,
+ * /wishlist and /game/<valid id>. Everything else falls back to /account:
+ * - other sites ("https://evil.com", "//evil.com"): an attacker could craft a
+ *   login link that redirects to their site afterwards (an "open redirect");
+ * - /login, /signup: the user would land on a form again (a loop);
+ * - /auth/confirm and API routes: callbacks, not pages to return to.
  */
 export function safeNextPath(value: string | null | undefined, fallback = "/account"): string {
-  const result = z
-    .string()
-    .max(200)
-    .regex(/^\/(?![/\\])[\w\-./?=&%]*$/)
-    .safeParse(value);
+  const result = z.string().max(200).refine(isReturnPage).safeParse(value);
   return result.success ? result.data : fallback;
+}
+
+function isReturnPage(path: string): boolean {
+  if (path === "/account" || path === "/wishlist") return true;
+  const game = /^\/game\/([^/?#]+)$/.exec(path);
+  return game !== null && gameIdSchema.safeParse(game[1]).success;
 }
 
 /**

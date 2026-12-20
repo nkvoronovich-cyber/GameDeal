@@ -26,6 +26,7 @@ import { randomBytes, randomInt } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { startApp } from "./integration/app.mjs";
+import { startAuthProxy } from "./integration/authProxy.mjs";
 import { cleanUp, supabaseCleanupAdapter } from "./integration/cleanup.mjs";
 import { makeCatalogue, startFixtureServer } from "./integration/fixtures.mjs";
 import { readLiveProject, resolveTarget } from "./integration/target.mjs";
@@ -654,9 +655,11 @@ async function runIntegration() {
      * Press "Add to wishlist" on Quest's page like a browser WITHOUT JavaScript:
      * post the form's own hidden fields back, with gameId replaced. The answer
      * is the page re-rendered with the action's result message.
+     * session: whose cookies to send; pageId: a game NOT on that user's list,
+     * so its page shows the add form.
      */
-    async function submitAdd(gameId) {
-      const page = await getPage(`/game/${questId}`, sc.cookieHeader());
+    async function submitAdd(gameId, session = sc, pageId = questId) {
+      const page = await getPage(`/game/${pageId}`, session.cookieHeader());
       const form = (page.body.match(/<form[^>]*>[\s\S]*?<\/form>/g) ?? []).find((html) => html.includes('name="gameId"'));
       if (!form) throw new Error("no add form on the game page");
       const body = new FormData();
@@ -665,11 +668,11 @@ async function runIntegration() {
         if (!name) continue;
         body.append(name, name === "gameId" ? gameId : unescapeAttr(input.match(/value="([^"]*)"/)?.[1] ?? ""));
       }
-      const response = await fetch(`${app.url}/game/${questId}`, {
+      const response = await fetch(`${app.url}/game/${pageId}`, {
         method: "POST",
         body,
         redirect: "manual",
-        headers: { cookie: sc.cookieHeader(), origin: app.url },
+        headers: { cookie: session.cookieHeader(), origin: app.url },
       });
       return { status: response.status, shown: visible(await response.text()) };
     }
@@ -802,6 +805,79 @@ async function runIntegration() {
       return "Glitch 4.99 @ store 1, Freebie 0.00, Unknown none";
     });
 
+    // ------------------------------- M7: limit under parallel requests ---
+    // Runs after H3: it opens Glitch's page, and H3 needs Glitch's FIRST view.
+    // User D gets 49 games, then pairs of requests are sent at the same time.
+    // Each Data API request is its own database transaction (READ COMMITTED,
+    // PostgREST's default), so this is what two browser tabs would do.
+    const d = await createTestUser("d");
+    const sd = browserLikeClient();
+    await sd.client.auth.signInWithPassword({ email: d.email, password: d.password });
+    const countOfD = async () => (await sd.client.from("wishlist_items").select("id", { count: "exact", head: true })).count;
+    const addAsD = (gameId) => sd.client.from("wishlist_items").insert({ game_id: gameId, title: `M7 ${gameId}` });
+    const isLimit = (error) => error?.message.includes("wishlist_limit");
+
+    await check("M7a", "49 games + two different games at the same time: one added, one 'full', exactly 50 (10 rounds)", async () => {
+      const fill = await sd.client.from("wishlist_items").insert(Array.from({ length: 49 }, (_, i) => ({ game_id: String(5000 + i), title: `M7 filler ${i}` })));
+      expect(!fill.error, `filling: ${fill.error?.message}`);
+      for (let round = 0; round < 10; round++) {
+        const [x, y] = [String(7000 + 2 * round), String(7001 + 2 * round)];
+        const results = await Promise.all([addAsD(x), addAsD(y)]);
+        const added = results.filter((r) => !r.error).length;
+        const full = results.filter((r) => isLimit(r.error)).length;
+        expect(added === 1 && full === 1, `round ${round + 1}: ${added} added, ${full} 'full', other: ${results.map((r) => r.error?.code).join("/")}`);
+        expect((await countOfD()) === 50, `round ${round + 1}: ${await countOfD()} rows`);
+        await sd.client.from("wishlist_items").delete().in("game_id", [x, y]); // back to 49
+      }
+      return "10 of 10 rounds: one added, one 'full', 50 rows";
+    });
+
+    await check("M7b", "a parallel request that fails and rolls back does not block the other one (5 rounds)", async () => {
+      for (let round = 0; round < 5; round++) {
+        const [x, y] = [String(7100 + 2 * round), String(7101 + 2 * round)];
+        // First request: a valid game plus an invalid row, so the whole statement rolls back.
+        const doomed = sd.client.from("wishlist_items").insert([{ game_id: x, title: "M7 doomed" }, { game_id: "x", title: "invalid" }]);
+        const [first, second] = await Promise.all([doomed, addAsD(y)]);
+        expect(first.error, `round ${round + 1}: the invalid batch was accepted`);
+        expect(!second.error, `round ${round + 1}: the other request failed: ${second.error?.message}`);
+        const rows = (await sd.client.from("wishlist_items").select("game_id").in("game_id", [x, y])).data.map((r) => r.game_id);
+        expect(rows.length === 1 && rows[0] === y, `round ${round + 1}: rows ${rows.join(",") || "none"}`);
+        expect((await countOfD()) === 50, `round ${round + 1}: ${await countOfD()} rows`);
+        await sd.client.from("wishlist_items").delete().eq("game_id", y); // back to 49
+      }
+      return "5 of 5 rounds: rolled-back request left nothing, the other was added";
+    });
+
+    await check("M7c", "the same game twice at the same time: one row (at 49, so the 50th)", async () => {
+      const results = await Promise.all([addAsD(questId), addAsD(questId)]);
+      const codes = results.map((r) => r.error?.code ?? "ok").sort().join("/");
+      expect(codes === "23505/ok", `answers ${codes}`);
+      const rows = (await sd.client.from("wishlist_items").select("id").eq("game_id", questId)).data;
+      expect(rows.length === 1 && (await countOfD()) === 50, `${rows.length} Quest rows, ${await countOfD()} in total`);
+    });
+
+    await check("M7d", "full list, real add form: an existing game is 'Already on your wishlist' (target kept); a new one is 'full'", async () => {
+      await sd.client.from("wishlist_items").update({ target_price: 7.5 }).eq("game_id", questId);
+      const retry = await submitAdd(questId, sd, glitchId);
+      expect(retry.shown.includes("Already on your wishlist."), `retry: no 'already' message (HTTP ${retry.status})`);
+      expect(!retry.shown.includes("is full"), "retry: says the list is full");
+      const target = (await sd.client.from("wishlist_items").select("target_price").eq("game_id", questId).single()).data;
+      expect(Number(target?.target_price) === 7.5, `target changed to ${target?.target_price}`);
+      const fiftyFirst = await submitAdd(racerId, sd, glitchId);
+      expect(fiftyFirst.shown.includes("Your wishlist is full (50 games)"), `51st: no 'full' message (HTTP ${fiftyFirst.status})`);
+      expect((await countOfD()) === 50, `${await countOfD()} rows`);
+    });
+
+    await check("M7e", "another user's list is refused the same way, short (A: 5) or full (D: 50)", async () => {
+      const short = await sb.client.from("wishlist_items").insert({ user_id: a.id, game_id: plantedId, title: "Planted" });
+      const full = await sb.client.from("wishlist_items").insert({ user_id: d.id, game_id: plantedId, title: "Planted" });
+      expect(short.error?.code === "42501" && full.error?.code === "42501", `short: ${short.error?.code ?? "accepted"}, full: ${full.error?.code ?? "accepted"}`);
+      expect(short.error.message === full.error.message, "the two refusals differ, so they reveal whether a list is full");
+      expect(!isLimit(full.error), "the refusal reveals that D's list is full");
+      expect((await countOfD()) === 50, "D's list changed");
+      return short.error.message;
+    });
+
     await check("S3", "expired access token is refreshed by proxy.ts (new cookie issued, page still works)", async () => {
       const name = [...sa.jar.keys()].find((k) => k.includes("auth-token"))?.replace(/\.\d+$/, "");
       const chunks = [...sa.jar.entries()].filter(([k]) => k === name || k.startsWith(`${name}.`)).sort(([x], [y]) => x.localeCompare(y, undefined, { numeric: true }));
@@ -832,6 +908,223 @@ async function runIntegration() {
       expect(!replay.body.includes("Member since") && !replay.body.includes("Integration A"), "a copied pre-logout cookie still shows account data");
       expect(replay.status === 307 || replay.body.includes("/login?next="), "no redirect to /login for the replayed cookie");
     });
+
+    // ------------------------------------- L1: cookies and logout ---
+    /** Cookies the response deletes (empty value or Max-Age=0) and those it sets. */
+    const cookieChanges = (headers) => {
+      const lines = headers.getSetCookie();
+      const auth = lines.filter((line) => line.split("=")[0].includes("auth-token"));
+      const deleted = auth.filter((line) => /^[^=]+=;|max-age=0/i.test(line)).map((line) => line.split("=")[0]);
+      return { deleted, set: auth.length - deleted.length };
+    };
+    /** A session cookie with expires_at in the past, so the proxy must refresh it (as in S3). */
+    const expiredCookieOf = (jar) => {
+      const name = [...jar.keys()].find((k) => k.includes("auth-token"))?.replace(/\.\d+$/, "");
+      const chunks = [...jar.entries()].filter(([k]) => k === name || k.startsWith(`${name}.`)).sort(([x], [y]) => x.localeCompare(y, undefined, { numeric: true }));
+      const session = JSON.parse(Buffer.from(chunks.map(([, v]) => v).join("").replace(/^base64-/, ""), "base64url").toString("utf8"));
+      session.expires_at = Math.floor(Date.now() / 1000) - 60;
+      return `${name}=base64-${Buffer.from(JSON.stringify(session)).toString("base64url")}`;
+    };
+    /** Press "Log out" in the header like a browser without JavaScript. */
+    async function submitLogout(baseUrl, cookie) {
+      const page = await (await fetch(`${baseUrl}/account`, { headers: { cookie }, redirect: "manual" })).text();
+      const form = (page.match(/<form[^>]*>[\s\S]*?<\/form>/g) ?? []).find((html) => html.includes("Log out"));
+      if (!form) throw new Error("no Log out form on /account");
+      const body = new FormData();
+      for (const input of form.match(/<input[^>]*>/g) ?? []) {
+        const name = input.match(/name="([^"]*)"/)?.[1];
+        if (name) body.append(name, unescapeAttr(input.match(/value="([^"]*)"/)?.[1] ?? ""));
+      }
+      const response = await fetch(`${baseUrl}/account`, { method: "POST", body, redirect: "manual", headers: { cookie, origin: baseUrl } });
+      await response.text();
+      return { status: response.status, location: response.headers.get("location") ?? "", headers: response.headers };
+    }
+
+    await check("L1a", "revoked session on a protected page: the redirect to /login also deletes the dead cookie, private + no-store", async () => {
+      const e = await createTestUser("e");
+      const se = browserLikeClient();
+      await se.client.auth.signInWithPassword({ email: e.email, password: e.password });
+      const token = (await se.client.auth.getSession()).data.session?.access_token;
+      const revoked = await admin.auth.admin.signOut(token, "global"); // ends every session of E on the server
+      expect(!revoked.error, `revoke: ${revoked.error?.message}`);
+      const page = await getPage("/wishlist", expiredCookieOf(se.jar));
+      expect(page.status === 307 && page.location.includes("/login?next="), `status ${page.status} → ${page.location}`);
+      const changes = cookieChanges(page.headers);
+      expect(changes.deleted.length > 0, "the redirect does not delete the dead session cookie, so every request retries the failed refresh");
+      const cache = page.headers.get("cache-control") ?? "";
+      expect(/private/.test(cache) && /no-store/.test(cache), `cache-control: "${cache}"`);
+      return `deleted ${changes.deleted.join(", ")}; cache-control ${cache}`;
+    });
+
+    await check("L1b", "logout through the app's own form: redirect home, session cookies deleted, old cookie shows no account", async () => {
+      const f = await createTestUser("f");
+      const sf = browserLikeClient();
+      await sf.client.auth.signInWithPassword({ email: f.email, password: f.password });
+      const oldCookie = sf.cookieHeader();
+      const result = await submitLogout(app.url, oldCookie);
+      expect(result.status === 303 && new URL(result.location, app.url).pathname === "/", `status ${result.status} → ${result.location}`);
+      expect(cookieChanges(result.headers).deleted.length > 0, "no session cookie deleted");
+      const replay = await getPage("/account", oldCookie);
+      // As in L1: the page may answer 307, or 200 with a streamed redirect to /login (redirect inside Suspense).
+      expect(!replay.body.includes(f.email), "a copied pre-logout cookie still shows the account");
+      expect(replay.status === 307 || replay.body.includes("/login?next="), `old cookie → ${replay.status}, no redirect to /login`);
+    });
+
+    await check("L1d", "the email-confirmation route answers private + no-store (checked on its failure path)", async () => {
+      const page = await getPage("/auth/confirm?code=not-a-real-code");
+      expect(page.status === 307 && page.location.includes("/login?error=confirm"), `status ${page.status} → ${page.location}`);
+      const cache = page.headers.get("cache-control") ?? "";
+      expect(/private/.test(cache) && /no-store/.test(cache), `cache-control: "${cache}"`);
+    });
+
+    // ----------------------- M1: authoritative checks, safe return paths ---
+    /**
+     * Follow redirects like a browser, including the ones Next.js streams
+     * inside a 200 page (<meta id="__next-page-redirect" ... url=...>).
+     * Stops after 8 hops: more means a redirect loop.
+     */
+    async function follow(baseUrl, path, cookie) {
+      const hops = [path];
+      let deletedSession = false;
+      for (let i = 0; i < 8; i++) {
+        const response = await fetch(`${baseUrl}${path}`, { redirect: "manual", headers: cookie ? { cookie } : {} });
+        const body = await response.text();
+        if (cookieChanges(response.headers).deleted.length > 0) deletedSession = true;
+        const meta = /<meta[^>]*id="__next-page-redirect"[^>]*>/.exec(body)?.[0];
+        const next = response.headers.get("location") ?? (meta ? unescapeAttr(/url=([^"]*)"/.exec(meta)?.[1] ?? "") : "");
+        if (!next) return { status: response.status, body: visible(body), hops, loop: false, deletedSession };
+        path = new URL(next, baseUrl).pathname + new URL(next, baseUrl).search;
+        hops.push(path);
+      }
+      return { status: 0, body: "", hops, loop: true, deletedSession };
+    }
+    /** The add form's fields on a game page, captured while the session still works. */
+    async function captureAddForm(cookie, gameId) {
+      const page = await (await fetch(`${app.url}/game/${gameId}`, { headers: { cookie } })).text();
+      const form = (page.match(/<form[^>]*>[\s\S]*?<\/form>/g) ?? []).find((html) => html.includes('name="gameId"'));
+      if (!form) throw new Error("no add form on the game page");
+      return [...(form.match(/<input[^>]*>/g) ?? [])].flatMap((input) => {
+        const name = input.match(/name="([^"]*)"/)?.[1];
+        return name ? [[name, unescapeAttr(input.match(/value="([^"]*)"/)?.[1] ?? "")]] : [];
+      });
+    }
+    async function postForm(baseUrl, pagePath, fields, cookie) {
+      const body = new FormData();
+      for (const [name, value] of fields) body.append(name, value);
+      const response = await fetch(`${baseUrl}${pagePath}`, { method: "POST", body, redirect: "manual", headers: { cookie, origin: baseUrl } });
+      return { status: response.status, location: response.headers.get("location") ?? "", shown: visible(await response.text()) };
+    }
+    const hasPasswordField = (body) => body.includes('name="password"');
+    const wishlistOf = async (userId) => (await admin.from("wishlist_items").select("game_id").eq("user_id", userId)).data ?? [];
+
+    await check("M1a", "revoked session: /login and /signup show their forms (no loop), pages and the add action refuse it", async () => {
+      const h = await createTestUser("h");
+      const sh = browserLikeClient();
+      await sh.client.auth.signInWithPassword({ email: h.email, password: h.password });
+      const cookie = sh.cookieHeader();
+      const fields = await captureAddForm(cookie, questId);
+      const token = (await sh.client.auth.getSession()).data.session?.access_token;
+      const revoked = await admin.auth.admin.signOut(token, "global"); // the access token itself stays valid for up to an hour
+      expect(!revoked.error, `revoke: ${revoked.error?.message}`);
+
+      const login = await follow(app.url, "/login", cookie);
+      expect(!login.loop, `/login loops: ${login.hops.slice(0, 5).join(" → ")} …`);
+      expect(hasPasswordField(login.body), `/login ends at ${login.hops.at(-1)} without a login form`);
+      const signup = await follow(app.url, "/signup", cookie);
+      expect(!signup.loop && hasPasswordField(signup.body), `/signup: ${signup.hops.slice(0, 5).join(" → ")}`);
+      const account = await follow(app.url, "/account", cookie);
+      expect(!account.loop && !account.body.includes(h.email) && hasPasswordField(account.body), `/account: ${account.hops.slice(0, 5).join(" → ")}`);
+      const add = await postForm(app.url, `/game/${questId}`, fields, cookie);
+      expect((await wishlistOf(h.id)).length === 0, `the add action accepted a revoked session (HTTP ${add.status})`);
+      return `/login: ${login.hops.join(" → ")}; /account: ${account.hops.join(" → ")}; add refused (HTTP ${add.status})`;
+    });
+
+    await check("M1b", "valid user: login skips to account, wishlist or the game; external, self and callback targets fall back", async () => {
+      const i = await createTestUser("i");
+      const si = browserLikeClient();
+      await si.client.auth.signInWithPassword({ email: i.email, password: i.password });
+      const cookie = si.cookieHeader();
+      const cases = [
+        ["/wishlist", "/wishlist"],
+        [`/game/${questId}`, `/game/${questId}`],
+        ["/login", "/account"],
+        ["/signup", "/account"],
+        ["/auth/confirm?code=x", "/account"],
+        ["https://evil.example/", "/account"],
+        ["//evil.example", "/account"],
+      ];
+      const wrong = [];
+      for (const [next, expected] of cases) {
+        const result = await follow(app.url, `/login?next=${encodeURIComponent(next)}`, cookie);
+        const landed = new URL(result.hops.at(-1), app.url).pathname;
+        if (result.loop || landed !== expected) wrong.push(`${next} → ${result.loop ? "loop" : landed}`);
+      }
+      expect(wrong.length === 0, wrong.join("; "));
+      const anonymousSignup = await follow(app.url, "/signup", "");
+      expect(hasPasswordField(anonymousSignup.body), "a logged-out visitor does not get the sign-up form");
+      return `${cases.length} destinations checked`;
+    });
+
+    // L1c needs its own app behind a proxy whose logout endpoint fails. Next
+    // allows one `next dev` per folder, so the main app is stopped first.
+    // The app's Supabase calls now go through a local proxy that can make
+    // chosen endpoints fail (tests/integration/authProxy.mjs).
+    const proxy = await startAuthProxy(target.url);
+    try {
+      app.stop();
+      app = await startApp({ supabase: { ...target, url: proxy.url }, cheapSharkBase: fixtures.baseUrl });
+      /** Log a new test user in through the proxy; returns the cookie header. */
+      const proxiedLogin = async (label) => {
+        const user = await createTestUser(label);
+        const jar = new Map();
+        const client = createServerClient(proxy.url, target.publishableKey, {
+          cookies: { getAll: () => [...jar].map(([name, value]) => ({ name, value })), setAll: (cs) => cs.forEach(({ name, value, options }) => (!value || options?.maxAge === 0 ? jar.delete(name) : jar.set(name, value))) },
+        });
+        const signIn = await client.auth.signInWithPassword({ email: user.email, password: user.password });
+        if (signIn.error) throw new Error(`sign-in through the proxy: ${signIn.error.message}`);
+        return { user, cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; ") };
+      };
+
+      await check("L1c", "Supabase logout fails: logged out on this device anyway, and the page says remote sign-out is unconfirmed", async () => {
+        const { cookie } = await proxiedLogin("g");
+        proxy.fail(["/auth/v1/logout"]);
+        try {
+          const result = await submitLogout(app.url, cookie);
+          expect(proxy.calls.failed > 0, "the logout request never reached Supabase");
+          expect(cookieChanges(result.headers).deleted.length > 0, `this device is still logged in (no cookie deleted; HTTP ${result.status} → ${result.location})`);
+          const landing = await (await fetch(new URL(result.location, app.url), { redirect: "manual" })).text();
+          expect(visible(landing).includes("could not confirm"), `landing page ${result.location} does not say the remote sign-out is unconfirmed`);
+          return `HTTP ${result.status} → ${result.location}`;
+        } finally {
+          proxy.fail([]);
+        }
+      });
+
+      await check("M1c", "Supabase outage: pages say 'try again' (no loop, no account data, session kept); the add action refuses safely", async () => {
+        const { user, cookie } = await proxiedLogin("j");
+        const fields = await captureAddForm(cookie, questId);
+        proxy.fail(["/auth/v1/user", "/auth/v1/token"]); // getUser() and token refresh fail; signatures still verify
+        try {
+          const problems = [];
+          for (const path of ["/account", "/wishlist", "/login"]) {
+            const result = await follow(app.url, path, cookie);
+            if (result.loop) problems.push(`${path} loops: ${result.hops.slice(0, 4).join(" → ")}`);
+            else if (!result.body.includes("not responding")) problems.push(`${path} → ${result.hops.at(-1)} has no 'not responding' message`);
+            if (result.body.includes(user.email)) problems.push(`${path} shows the account email`);
+            if (result.deletedSession) problems.push(`${path} deleted the session cookie`);
+          }
+          const add = await postForm(app.url, `/game/${questId}`, fields, cookie);
+          if (!add.shown.includes("not responding")) problems.push(`add action: no 'not responding' message (HTTP ${add.status} ${add.location})`);
+          if ((await wishlistOf(user.id)).length !== 0) problems.push("add action saved a row without a confirmed user");
+          expect(problems.length === 0, problems.join("; "));
+          return `${proxy.calls.failed} simulated failures`;
+        } finally {
+          proxy.fail([]);
+        }
+      });
+    } finally {
+      await proxy.close();
+    }
   } catch (error) {
     record("SETUP", "test setup", false, error instanceof Error ? error.message : String(error));
   } finally {

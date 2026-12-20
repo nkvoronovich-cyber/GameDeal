@@ -10,7 +10,7 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import SignUpForm from "@/components/auth/SignUpForm";
 import StateMessage from "@/components/StateMessage";
-import { getSessionEmail } from "@/lib/auth";
+import { checkUser } from "@/lib/auth";
 import { getSupabaseConfig } from "@/lib/supabase/config";
 
 export async function generateMetadata(): Promise<Metadata> {
@@ -46,6 +46,8 @@ async function SignUpContent() {
   if (!getSupabaseConfig()) {
     return <StateMessage kind="error" title="Accounts are not available: Supabase is not configured on this server." />;
   }
-  if ((await getSessionEmail()) !== null) redirect("/account");
+  // Authoritative check (audit M1): only a confirmed session skips the form,
+  // so a revoked or unverifiable session can still reach sign-up.
+  if ((await checkUser()).status === "logged-in") redirect("/account");
   return <SignUpForm />;
 }
