@@ -1,26 +1,110 @@
+/*
+ * GameDeal design system: "departure board".
+ *
+ * Every colour, text size and spacing step used in the UI is defined here as
+ * a named token, so components never use one-off values. Tailwind 4 turns
+ * each `--color-*` / `--text-*` token below into utilities (bg-board,
+ * text-ink, text-title, ...).
+ *
+ * Standards this follows (sources in DECISIONS.md):
+ * - Spacing: 8px grid (4px for small details). Tailwind's scale is 4px-based,
+ *   so we only use even steps: 2 = 8px, 4 = 16px, 6 = 24px, 8 = 32px, 12 = 48px.
+ * - Type: modular scale with ratio 1.25 (13 / 16 / 20 / 25 / 31 px),
+ *   body text 16px with line height 1.5. Prices use `tabular-nums` so digits
+ *   line up in columns.
+ * - Contrast: every text colour is at least 4.5:1 on every background
+ *   (WCAG 2.2 AA); measured values are in DECISIONS.md.
+ * - Touch targets: buttons and list rows are at least 48px tall.
+ */
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+@theme {
+  /* --- Surfaces (darkest to lightest) --- */
+  --color-board: #0f1115;   /* page background */
+  --color-panel: #171a21;   /* cards, offer rows */
+  --color-raised: #1f232b;  /* hover, skeletons */
+  --color-line: #2c313a;    /* decorative dividers */
+  --color-edge: #6e7480;    /* input borders: 3:1 for form controls */
+
+  /* --- Text --- */
+  --color-ink: #f2f0ea;     /* main text, 16.6:1 on board */
+  --color-muted: #a8a49b;   /* secondary text, 7.6:1 on board */
+
+  /* --- Signal colours (always paired with a word, never colour alone) --- */
+  --color-signal: #f5c518;  /* brand yellow: links, focus, primary buttons */
+  --color-buy: #4ade80;
+  --color-good: #f5c518;
+  --color-wait: #f87171;
+  --color-danger: #f87171;
+
+  /* --- Deal Rating as item rarity (text colour / frame colour) --- */
+  --color-legendary: #f0a04b;
+  --color-legendary-frame: #e8922a;
+  --color-epic: #aba5f0;
+  --color-epic-frame: #7f77dd;
+  --color-rare: #85b7eb;
+  --color-rare-frame: #378add;
+  --color-common: #b3b3b3;
+  --color-common-frame: #6b6b6b;
+
+  /* --- Fonts (loaded in app/layout.tsx with next/font) --- */
+  --font-sans: var(--font-plex-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-plex-mono), ui-monospace, monospace;
+
+  /* --- Type scale: ratio 1.25 --- */
+  --text-caption: 0.8125rem;            /* 13px: labels, meta */
+  --text-caption--line-height: 1.5;
+  --text-body: 1rem;                    /* 16px: body text */
+  --text-body--line-height: 1.5;
+  --text-title-sm: 1.25rem;             /* 20px: card titles, prices */
+  --text-title-sm--line-height: 1.3;
+  --text-title: 1.5625rem;              /* 25px: section headings */
+  --text-title--line-height: 1.2;
+  --text-display: 1.953rem;             /* 31px: page headings */
+  --text-display--line-height: 1.15;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+@layer base {
+  html {
+    color-scheme: dark; /* dark form controls and scrollbars */
   }
+
+  body {
+    background: var(--color-board);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: 1.5;
+  }
+
+  /* One visible focus style for every link, button and input (WCAG 2.4.7). */
+  :focus-visible {
+    outline: 2px solid var(--color-signal);
+    outline-offset: 2px;
+  }
+
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+/*
+ * A few reusable classes. Kept here (not repeated in every file) so all
+ * buttons and inputs look and behave the same. `@utility` makes them work
+ * like built-in Tailwind classes (with hover:, sm: and so on).
+ */
+@utility btn {
+  @apply inline-flex min-h-12 items-center justify-center gap-2 border px-4 font-mono text-caption font-medium tracking-wider uppercase disabled:opacity-60;
+}
+@utility btn-primary {
+  @apply btn border-signal bg-signal text-board hover:border-ink hover:bg-ink;
+}
+@utility btn-secondary {
+  @apply btn border-edge text-ink hover:border-ink;
+}
+@utility field {
+  @apply min-h-12 w-full min-w-0 border border-edge bg-panel px-4 text-body text-ink placeholder:text-muted aria-[invalid=true]:border-danger;
+}
+@utility label-caps {
+  @apply font-mono text-caption tracking-wider text-muted uppercase;
+}
+@utility link {
+  @apply text-signal underline underline-offset-4 hover:text-ink;
 }

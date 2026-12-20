@@ -1,69 +1,170 @@
-import Image from "next/image";
+/**
+ * Home page: search bar, a carousel of the top 3 deals, and the "departure
+ * board" of today's top 20 deals sorted by CheapShark Deal Rating.
+ *
+ * The heading and search bar render instantly. The carousel and the board
+ * sit inside <Suspense>; their data is cached (lib/cheapshark.ts), so
+ * Next.js prerenders them and refreshes them every 10 minutes. Both use the
+ * same cached getTopDeals(20) call, so CheapShark is asked only once.
+ */
+import type { Metadata } from "next";
+import { Suspense } from "react";
+import DealCarousel, { type CarouselSlide } from "@/components/DealCarousel";
+import GameRow from "@/components/GameRow";
+import ListSkeleton from "@/components/ListSkeleton";
+import SearchForm from "@/components/SearchForm";
+import StateMessage from "@/components/StateMessage";
+import { getGameDetails, getStores, getTopDeals, indexStores, type Deal, type Store } from "@/lib/cheapshark";
+import { discountPercent } from "@/lib/cheapsharkParse";
+import { getBuyOrWait } from "@/lib/dealLogic";
+import { hasSteamHero, steamHeroUrl } from "@/lib/steamImages";
 
-export default function Home() {
+export async function generateMetadata(): Promise<Metadata> {
+  return {
+    title: { absolute: "GameDeal: best PC game deals right now" },
+    description:
+      "Today's best PC game deals across Steam, GOG, Fanatical and more, ranked by deal rating. Search any game to compare prices.",
+    alternates: { canonical: "/" },
+  };
+}
+
+export default function HomePage() {
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+    <div className="flex flex-col gap-12">
+      <section className="flex flex-col gap-4">
+        <h1 className="text-display font-semibold">Find the best price for any PC game</h1>
+        <p className="max-w-prose text-muted">
+          Compare stores, see the lowest price ever, and know whether to buy now or wait.
+        </p>
+        <SearchForm />
+      </section>
+
+      <Suspense fallback={<div className="h-64 animate-pulse bg-panel sm:h-80" role="status" aria-label="Loading top deals" />}>
+        <TopCarousel />
+      </Suspense>
+
+      <section aria-labelledby="top-deals-heading" className="flex flex-col gap-4">
+        <div className="flex flex-col gap-2">
+          <h2 id="top-deals-heading" className="text-title font-semibold">
+            Today&apos;s departures
+          </h2>
+          <p className="font-mono text-caption text-muted">Top 20 deals by deal rating · refreshed every 10 minutes · USD</p>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
+        <Suspense fallback={<ListSkeleton rows={8} label="Loading top deals…" />}>
+          <TopDeals />
+        </Suspense>
+      </section>
+    </div>
+  );
+}
+
+/**
+ * Picks the 3 best-rated deals that have large Steam artwork and works out
+ * the Buy-or-Wait verdict for each. If anything fails, the carousel is
+ * simply left out: the board below shows the same deals and its own error.
+ */
+async function TopCarousel() {
+  const slides = await loadCarouselSlides();
+  return slides.length > 0 ? <DealCarousel slides={slides} /> : null;
+}
+
+async function loadCarouselSlides(): Promise<CarouselSlide[]> {
+  try {
+    const deals = await getTopDeals(20);
+
+    // One slide per game, only games sold on Steam (they have artwork).
+    const seen = new Set<string>();
+    const candidates = deals.filter((deal) => {
+      if (!deal.steamAppID || seen.has(deal.gameID)) return false;
+      seen.add(deal.gameID);
+      return true;
+    });
+
+    // Check the first 8 candidates in parallel and keep the first 3 with artwork.
+    const checks = await Promise.all(candidates.slice(0, 8).map((deal) => hasSteamHero(deal.steamAppID!)));
+    const chosen = candidates.slice(0, 8).filter((_, i) => checks[i]).slice(0, 3);
+    return await Promise.all(
+      chosen.map(async (deal) => {
+        // Needed for the all-time low; if it fails we just show no verdict.
+        // An unknown low stays null (getBuyOrWait then never says BUY).
+        const game = await getGameDetails(deal.gameID).catch(() => null);
+        const verdict = game
+          ? getBuyOrWait({
+              currentBestPrice: deal.salePrice,
+              cheapestPriceEver: game.lowestEver?.price ?? null,
+              dealRating: deal.dealRating,
+            }).verdict
+          : null;
+        return {
+          gameId: deal.gameID,
+          title: deal.title,
+          imageUrl: steamHeroUrl(deal.steamAppID!),
+          price: deal.salePrice,
+          normalPrice: deal.normalPrice,
+          savingsPercent: discountPercent(deal.salePrice, deal.normalPrice),
+          dealRating: deal.dealRating,
+          verdict,
+        };
+      }),
+    );
+  } catch (error) {
+    console.error("Failed to build the deals carousel", error);
+    return [];
+  }
+}
+
+async function TopDeals() {
+  let deals: Deal[];
+  let stores: Record<string, Store>;
+  try {
+    const [dealList, storeList] = await Promise.all([getTopDeals(20), getStores()]);
+    deals = dealList;
+    stores = indexStores(storeList);
+  } catch (error) {
+    // Keep the rest of the page (search) usable if CheapShark is down.
+    console.error("Failed to load top deals", error);
+    return (
+      <StateMessage kind="error" title="Could not load deals right now.">
+        The price service did not respond. You can still search, or reload the page in a minute.
+      </StateMessage>
+    );
+  }
+
+  if (deals.length === 0) {
+    return <StateMessage kind="empty" title="No deals found at the moment." />;
+  }
+
+  return (
+    <div>
+      {/* Column labels, like the top row of a departure board (hidden on phones). */}
+      <div
+        aria-hidden="true"
+        className="hidden grid-cols-[7rem_minmax(0,1fr)_auto_5rem] gap-x-4 border-b border-signal pb-2 font-mono text-caption text-signal sm:grid"
+      >
+        <span />
+        <span>GAME</span>
+        <span className="text-right">NOW</span>
+        <span className="text-right">OFF</span>
+      </div>
+      <ul>
+        {deals.map((deal) => {
+          // Worked out from the two prices shown, so it always matches them.
+          const percentOff = discountPercent(deal.salePrice, deal.normalPrice);
+          return (
+            <GameRow
+              key={deal.dealID}
+              gameId={deal.gameID}
+              title={deal.title}
+              thumb={deal.thumb}
+              price={deal.salePrice}
+              normalPrice={deal.normalPrice}
+              dealRating={deal.dealRating}
+              detail={stores[deal.storeID]?.storeName ?? "Unknown store"}
+              status={percentOff !== null ? <span className="text-signal">−{percentOff}%</span> : undefined}
             />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
+          );
+        })}
+      </ul>
     </div>
   );
 }

@@ -1,0 +1,562 @@
+/**
+ * Integration test: real Supabase (a DISPOSABLE project only) + the real app
+ * + a local CheapShark stand-in with fixed prices. (Audit task M9.)
+ *
+ *   npm run test:integration            full run against .env.integration
+ *   npm run test:offline-app            app + fixtures only, Supabase off, no writes anywhere
+ *   ... -- --simulate-cleanup-failure   prove that leftover test data fails the run
+ *   ... -- --env <file>                 use another settings file (default .env.integration)
+ *
+ * Order of events, and why:
+ * 1. DECIDE the target with no network at all (tests/integration/target.mjs).
+ *    It must be a separate project, confirmed by typing its ref. Only the
+ *    two PUBLIC values of .env.local are read, to recognise the live project.
+ * 2. PREFLIGHT with read-only requests: do the keys belong to that URL, are
+ *    the tables there, and does the project hold only this test's accounts?
+ * 3. Only then START a private copy of the app (tests/integration/app.mjs) and
+ *    the fixture server (tests/integration/fixtures.mjs), and run the checks.
+ * 4. CLEAN UP and COUNT what is left (tests/integration/cleanup.mjs). Any
+ *    leftover makes the run fail. Exit codes: 0 pass, 1 fail, 2 refused.
+ *
+ * Passwords are random and never printed; cookies and keys are never printed.
+ */
+import { createServerClient } from "@supabase/ssr";
+import { createClient } from "@supabase/supabase-js";
+import { randomBytes, randomInt } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
+import { startApp } from "./integration/app.mjs";
+import { cleanUp, supabaseCleanupAdapter } from "./integration/cleanup.mjs";
+import { makeCatalogue, startFixtureServer } from "./integration/fixtures.mjs";
+import { readLiveProject, resolveTarget } from "./integration/target.mjs";
+
+const args = process.argv.slice(2);
+const OFFLINE = args.includes("--offline");
+const SIMULATE_CLEANUP_FAILURE = args.includes("--simulate-cleanup-failure");
+const envFile = args.includes("--env") ? args[args.indexOf("--env") + 1] : ".env.integration";
+
+const TEST_EMAIL = /^gamedeal-it-\d+-[a-z]+@example\.com$/;
+const results = [];
+
+/* ----------------------------------------------------------- helpers --- */
+
+function record(id, name, ok, detail = "") {
+  results.push({ id, name, ok, detail });
+  console.log(`${ok ? "PASS" : "FAIL"}  ${id.padEnd(4)} ${name}${detail ? `  (${detail})` : ""}`);
+}
+
+async function check(id, name, fn) {
+  try {
+    const detail = await fn();
+    record(id, name, true, typeof detail === "string" ? detail : "");
+  } catch (error) {
+    record(id, name, false, error instanceof Error ? error.message : String(error));
+  }
+}
+
+function expect(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function refuse(reason) {
+  console.error(`REFUSED before any write: ${reason}`);
+  process.exit(2);
+}
+
+/** Bounded polling for work the app does in the background (after()). */
+async function waitFor(fn, { timeoutMs = 15_000, intervalMs = 500 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await fn();
+    if (value || Date.now() >= deadline) return value;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
+
+const utcDay = () => new Date().toISOString().slice(0, 10);
+
+/** What a visitor sees: no <script> data (React's copy of the page), no <!-- --> text markers. */
+const visible = (html) => html.replace(/<script[\s\S]*?<\/script>/g, "").replace(/<!-- -->/g, "");
+const count = (text, needle) => text.split(needle).length - 1;
+/** Every whole word "Free" with a little context (so "Freebie" does not count). */
+const freeWords = (text) => [...text.matchAll(/.{0,30}\bFree\b.{0,10}/g)].map((m) => m[0].replace(/\s+/g, " "));
+/** The verdict word on a game page, or null when no verdict is shown. */
+const verdictOf = (html) => visible(html).match(/our advice is <\/span><span[^>]*>([A-Z ]+)<\/span>/)?.[1] ?? null;
+
+function pageFetcher(appUrl) {
+  return async (path, cookie) => {
+    const response = await fetch(`${appUrl}${path}`, { redirect: "manual", headers: cookie ? { cookie } : {} });
+    return { status: response.status, location: response.headers.get("location") ?? "", body: await response.text(), headers: response.headers };
+  };
+}
+
+/* ---------------------------------------------- offline app check ---- */
+
+async function runOffline() {
+  const catalogue = makeCatalogue(String(randomInt(100000, 1000000)));
+  const fixtures = await startFixtureServer(catalogue);
+  let app;
+  try {
+    app = await startApp({ supabase: null, cheapSharkBase: fixtures.baseUrl });
+    const getPage = pageFetcher(app.url);
+    const { questId, racerId, expected } = catalogue;
+
+    await check("O1", "app runs in test mode: .env.local not loaded, Supabase off", async () => {
+      // Next prints "- Environments: <files>" whenever it loads an env file.
+      expect(!app.output().includes(".env.local"), "the app output mentions .env.local");
+      expect(!app.output().includes("Environments:"), "the app loaded an env file");
+      const account = await getPage("/account");
+      expect(!account.body.includes("Member since"), "account data shown with Supabase off");
+    });
+    await check("O2", "home page lists the fixture deals (not real CheapShark data)", async () => {
+      const home = await getPage("/");
+      expect(home.status === 200, `status ${home.status}`);
+      expect(home.body.includes(expected.questTitle) && home.body.includes(expected.racerTitle), "fixture titles missing");
+      expect(fixtures.requests.some((r) => r.startsWith("/api/1.0/deals")), "the fixture server got no /deals request");
+    });
+    await check("O3", "search finds a fixture game; an unknown title shows the empty state", async () => {
+      const hit = await getPage(`/search?q=${encodeURIComponent("Fixture Racer")}`);
+      expect(hit.body.includes(expected.racerTitle), "Fixture Racer not found");
+      const miss = await getPage("/search?q=zzzz");
+      expect(miss.body.includes("No games found for"), "empty state missing");
+    });
+    await check("O4", "game page: cheapest offer first, fixed price $12.34, receipt saves $37.65", async () => {
+      const page = await getPage(`/game/${questId}`);
+      expect(page.status === 200, `status ${page.status}`);
+      expect(page.body.includes("$12.34"), "$12.34 missing");
+      const one = page.body.indexOf("Fixture Store One");
+      const seven = page.body.indexOf("Fixture Store Seven");
+      expect(one !== -1 && seven !== -1 && one < seven, "offers not sorted cheapest first");
+      expect(page.body.includes("$37.65"), "receipt saving $37.65 missing ($49.99 − $12.34)");
+    });
+    await check("O5", "unknown game id shows the not-found page", async () => {
+      const page = await getPage(`/game/8${racerId.slice(1, -1)}9`);
+      expect(page.body.includes("We couldn"), `no not-found text (status ${page.status})`);
+      return `HTTP ${page.status}`;
+    });
+    // ---- H1: unknown is not zero (edge-case games, see fixtures.mjs) ----
+    await check("O7", "Glitch: a null-price offer is ignored; $4.99 wins; same-store ratings 4 and 7 kept; stale 10 ignored → WAIT", async () => {
+      const page = visible((await getPage(`/game/${catalogue.glitchId}`)).body);
+      expect(!/\bFree\b/.test(page), "'Free' shown although no offer is free");
+      expect(page.includes("$4.99"), "$4.99 missing");
+      expect(!page.includes("Fixture Store Seven"), "the null-price offer (store 7) is listed");
+      expect(page.includes("Common · 4.0") && page.includes("Rare · 7.0"), "the two store-1 editions do not show their own ratings 4.0 and 7.0");
+      const verdict = verdictOf((await getPage(`/game/${catalogue.glitchId}`)).body);
+      expect(verdict === "WAIT", `verdict ${verdict}, expected WAIT (the stale 10.0 rating must not count)`);
+    });
+    await check("O8", "Unknown: no valid price → no Free, no verdict, no receipt, no invented low", async () => {
+      const raw = (await getPage(`/game/${catalogue.unknownId}`)).body;
+      const page = visible(raw);
+      expect(page.includes(expected.unknownTitle), "page did not render");
+      expect(!/\bFree\b/.test(page), "'Free' shown for unknown prices");
+      expect(verdictOf(raw) === null, `a verdict is shown: ${verdictOf(raw)}`);
+      expect(!page.includes("You pay"), "a savings receipt is shown");
+      expect(!page.includes("$0.00"), "$0.00 shown (missing low became zero?)");
+    });
+    await check("O9", "Freebie: genuine zero is 'Free' and BUY; out-of-range rating 11 shows no rarity", async () => {
+      const raw = (await getPage(`/game/${catalogue.freebieId}`)).body;
+      const page = visible(raw);
+      expect(/\bFree\b/.test(page), "'Free' missing for a free game");
+      expect(verdictOf(raw) === "BUY", `verdict ${verdictOf(raw)}, expected BUY`);
+      expect(!page.includes("11.0"), "rating 11 displayed");
+    });
+    await check("O10", "search: only the genuinely free game says Free (Unknown's blank price does not)", async () => {
+      const page = visible((await getPage("/search?q=Fixture")).body);
+      expect(page.includes(expected.unknownTitle) && page.includes(expected.freebieTitle), "fixture games missing from results");
+      const free = freeWords(page);
+      expect(free.length === 1, `'Free' as a word ${free.length} times, expected 1: ${JSON.stringify(free)}`);
+      return `${count(page, "Free")} raw matches incl. the title "Freebie"; 1 whole word: ${JSON.stringify(free[0])}`;
+    });
+    await check("O11", "home: invalid prices never become deals; rating 11 shows no rarity", async () => {
+      const page = visible((await getPage("/")).body);
+      expect(page.includes(expected.freebieTitle), "Freebie missing from the board");
+      expect(!page.includes(expected.unknownTitle), "a game with no valid price is on the deals board");
+      const free = freeWords(page);
+      expect(free.length === 1, `'Free' as a word ${free.length} times, expected 1: ${JSON.stringify(free)}`);
+      return `${count(page, "Free")} raw matches incl. the title "Freebie"; 1 whole word: ${JSON.stringify(free[0])}`;
+      expect(!page.includes("11.0"), "rating 11 displayed");
+    });
+
+    await check("O6", "every request the app made was answered by an implemented fixture", async () => {
+      expect(fixtures.requests.length > 0, "no requests");
+      expect(fixtures.unhandled.length === 0, `unanswered: ${fixtures.unhandled.join(", ")}`);
+      const endpoints = [...new Set(fixtures.requests.map((r) => r.split("?")[0]))].sort();
+      return `${fixtures.requests.length} requests to ${endpoints.join(", ")}`;
+    });
+  } catch (error) {
+    record("SETUP", "offline app check", false, error instanceof Error ? error.message : String(error));
+  } finally {
+    app?.stop();
+    await fixtures.close();
+  }
+}
+
+/* -------------------------------------------- full integration run --- */
+
+async function preflight(target) {
+  const admin = createClient(target.url, target.secretKey, { auth: { persistSession: false, autoRefreshToken: false } });
+  const anon = createClient(target.url, target.publishableKey, { auth: { persistSession: false } });
+
+  const users = await admin.auth.admin.listUsers({ page: 1, perPage: 1000 });
+  if (users.error) refuse(`the secret key was not accepted by IT_SUPABASE_URL (${users.error.status || users.error.message}).`);
+  const others = users.data.users.filter((u) => !TEST_EMAIL.test(u.email ?? ""));
+  if (others.length > 0) {
+    refuse(`the target project has ${others.length} account(s) not created by this test. A disposable project has none; delete them or use another project.`);
+  }
+
+  const publicRead = await anon.from("price_snapshots").select("id", { count: "exact", head: true });
+  if (publicRead.error) refuse(`the publishable key or the migrations do not work on IT_SUPABASE_URL (${publicRead.error.code ?? publicRead.error.message}).`);
+  // The secret key needs a few rights for checking and cleanup (supabase/tests/disposable_setup.sql).
+  // The delete matches no row (ids never start with 0); it only tests the permission.
+  const needs = [
+    ["select on profiles", admin.from("profiles").select("id").limit(1)],
+    ["select on wishlist_items", admin.from("wishlist_items").select("id").limit(1)],
+    ["delete on price_snapshots", admin.from("price_snapshots").delete().eq("game_id", "0")],
+  ];
+  const missing = [];
+  for (const [right, request] of needs) {
+    const { error } = await request;
+    if (error) missing.push(`${right} (${error.code ?? error.message})`);
+  }
+  if (missing.length > 0) {
+    refuse(`the secret key lacks: ${missing.join(", ")}. Apply supabase/migrations, then supabase/tests/disposable_setup.sql, in the test project.`);
+  }
+
+  return { admin, staleTestUsers: users.data.users.length };
+}
+
+async function runIntegration() {
+  // 1. Decide (no network). Only the two public values of .env.local are read.
+  const env = existsSync(envFile) ? parseEnv(readFileSync(envFile, "utf8")) : {};
+  if (process.env.APP_URL) env.APP_URL ??= process.env.APP_URL;
+  const live = existsSync(".env.local") ? readLiveProject(readFileSync(".env.local", "utf8")) : {};
+  const decision = resolveTarget(env, live);
+  if (!decision.ok) refuse(decision.reason);
+  const { target } = decision;
+
+  // 2. Read-only preflight.
+  const { admin, staleTestUsers } = await preflight(target);
+  console.log(`Target: disposable project "${target.ref}" (preflight passed${staleTestUsers ? `, ${staleTestUsers} leftover test user(s) from an earlier run` : ""}).`);
+
+  // 3. Fixtures and app.
+  const runId = String(randomInt(100000, 1000000));
+  const catalogue = makeCatalogue(runId);
+  const { questId, racerId, glitchId, unknownId, freebieId, expected } = catalogue;
+  const plantedId = `8${runId}9`; // used only in refused inserts
+  const deniedSnapshotId = `8${runId}3`;
+  const ledger = { userIds: [], gameIds: [questId, racerId, glitchId, unknownId, freebieId, plantedId, deniedSnapshotId] };
+  const fixtures = await startFixtureServer(catalogue);
+  let app;
+
+  async function createTestUser(label, confirmed = true) {
+    const email = `gamedeal-it-${Date.now()}-${label}@example.com`;
+    const password = randomBytes(18).toString("base64url");
+    const { data, error } = await admin.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: confirmed,
+      user_metadata: { display_name: `Integration ${label.toUpperCase()}` },
+    });
+    if (error) throw new Error(`createUser ${label}: ${error.message}`);
+    ledger.userIds.push(data.user.id);
+    return { id: data.user.id, email, password };
+  }
+
+  /** A user-level client that keeps its session cookies in a Map, like a browser. */
+  function browserLikeClient() {
+    const jar = new Map();
+    const client = createServerClient(target.url, target.publishableKey, {
+      cookies: {
+        getAll: () => [...jar].map(([name, value]) => ({ name, value })),
+        setAll: (cookies) => {
+          for (const { name, value, options } of cookies) {
+            if (!value || options?.maxAge === 0) jar.delete(name);
+            else jar.set(name, value);
+          }
+        },
+      },
+    });
+    return { client, jar, cookieHeader: () => [...jar].map(([name, value]) => `${name}=${value}`).join("; ") };
+  }
+
+  const snapshotRows = async (gameId) => {
+    const { data, error } = await admin.from("price_snapshots").select("best_price, store_id, captured_on, captured_at").eq("game_id", gameId);
+    if (error) throw new Error(error.message);
+    return data;
+  };
+
+  try {
+    app = await startApp({ supabase: target, cheapSharkBase: fixtures.baseUrl });
+    const getPage = pageFetcher(app.url);
+
+    await check("F0", "test app uses the fixtures and did not load .env.local", async () => {
+      expect(!app.output().includes(".env.local"), "the app output mentions .env.local");
+      const home = await getPage("/");
+      expect(home.body.includes(expected.questTitle), "fixture game missing on the home page");
+    });
+
+    const a = await createTestUser("a");
+    const b = await createTestUser("b");
+    const anon = createClient(target.url, target.publishableKey, { auth: { persistSession: false } });
+    const sa = browserLikeClient();
+    const sb = browserLikeClient();
+
+    // ---------------------------------------------------------- auth ---
+    await check("A1", "confirmed user can log in with email + password", async () => {
+      const { error } = await sa.client.auth.signInWithPassword({ email: a.email, password: a.password });
+      expect(!error, error?.message);
+      expect([...sa.jar.keys()].some((k) => k.startsWith(`sb-${target.ref === "local" ? "127" : target.ref}-auth-token`)), "no session cookie for the disposable project");
+    });
+    await sb.client.auth.signInWithPassword({ email: b.email, password: b.password });
+
+    await check("A2", "wrong password is rejected", async () => {
+      const { error } = await anon.auth.signInWithPassword({ email: a.email, password: "wrong-password-123" });
+      expect(error?.code === "invalid_credentials", `expected invalid_credentials, got ${error?.code ?? "success"}`);
+    });
+
+    await check("A3", "unconfirmed user cannot log in (Confirm email is ON)", async () => {
+      const u = await createTestUser("unconfirmed", false);
+      const { error } = await anon.auth.signInWithPassword({ email: u.email, password: u.password });
+      expect(error?.code === "email_not_confirmed", `expected email_not_confirmed, got ${error?.code ?? "success"}`);
+    });
+
+    // ------------------------------------------------------ database ---
+    await check("D3", "sign-up trigger created A's profile with display name", async () => {
+      const { data, error } = await sa.client.from("profiles").select("id, display_name");
+      expect(!error, error?.message);
+      expect(data.length === 1 && data[0].id === a.id, `A sees ${data.length} profiles`);
+      expect(data[0].display_name === "Integration A", `display_name = ${data[0].display_name}`);
+    });
+
+    await check("W1", "A adds five fixture games with fixed targets; user_id is filled by the database", async () => {
+      const { data, error } = await sa.client
+        .from("wishlist_items")
+        .insert([
+          { game_id: questId, title: expected.questTitle, target_price: 15 }, // best 12.34 → reached
+          { game_id: racerId, title: expected.racerTitle, target_price: 4 }, // best 4.50 → not reached
+          { game_id: glitchId, title: expected.glitchTitle, target_price: 1 }, // null offer ignored, best 4.99 → not reached (H1)
+          { game_id: unknownId, title: expected.unknownTitle, target_price: 100 }, // no valid price → never reached (H1)
+          { game_id: freebieId, title: expected.freebieTitle, target_price: 0 }, // genuinely free → zero target reached (H1)
+        ])
+        .select("user_id");
+      expect(!error, error?.message);
+      expect(data.length === 5 && data.every((row) => row.user_id === a.id), "user_id is not A");
+    });
+
+    await check("W2", "adding the same game twice is refused (unique)", async () => {
+      const { error } = await sa.client.from("wishlist_items").insert({ game_id: questId, title: expected.questTitle });
+      expect(error?.code === "23505", `expected 23505, got ${error?.code ?? "success"}`);
+    });
+
+    await check("I1", "B cannot see A's wishlist or profile", async () => {
+      const items = await sb.client.from("wishlist_items").select("id");
+      const profiles = await sb.client.from("profiles").select("id");
+      expect(items.data.length === 0, `B sees ${items.data.length} wishlist rows`);
+      expect(profiles.data.length === 1 && profiles.data[0].id === b.id, "B sees a profile that is not theirs");
+    });
+
+    await check("I2", "B cannot update or delete A's items", async () => {
+      const upd = await sb.client.from("wishlist_items").update({ target_price: 0 }).eq("user_id", a.id).select("id");
+      const del = await sb.client.from("wishlist_items").delete().eq("user_id", a.id).select("id");
+      expect(upd.data.length === 0 && del.data.length === 0, "B changed A's rows");
+      const still = await sa.client.from("wishlist_items").select("target_price").eq("game_id", questId).single();
+      expect(Number(still.data.target_price) === 15, "A's row was modified");
+    });
+
+    await check("I3", "B cannot insert a row owned by A (attempted, refused)", async () => {
+      const { error } = await sb.client.from("wishlist_items").insert({ user_id: a.id, game_id: plantedId, title: "Planted" });
+      expect(error?.code === "42501", `expected 42501, got ${error?.code ?? "success"}`);
+    });
+
+    await check("D4", "only target_price can be changed; negative price refused", async () => {
+      const title = await sa.client.from("wishlist_items").update({ title: "Hacked" }).eq("game_id", questId);
+      expect(title.error?.code === "42501", `title update: ${title.error?.code ?? "allowed"}`);
+      const negative = await sa.client.from("wishlist_items").update({ target_price: -1 }).eq("game_id", questId);
+      expect(negative.error?.code === "23514", `negative price: ${negative.error?.code ?? "allowed"}`);
+    });
+
+    await check("D5", "anonymous visitors cannot read wishlists or profiles", async () => {
+      const w = await anon.from("wishlist_items").select("id");
+      const p = await anon.from("profiles").select("id");
+      expect(w.error?.code === "42501" && p.error?.code === "42501", `wishlist ${w.error?.code}, profiles ${p.error?.code}`);
+    });
+
+    await check("D6", "nobody but the server can write price history (inserts attempted, refused)", async () => {
+      const row = { game_id: deniedSnapshotId, best_price: 0.01, store_id: "1" };
+      const asAnon = await anon.from("price_snapshots").insert(row);
+      const asUser = await sb.client.from("price_snapshots").insert(row);
+      const read = await anon.from("price_snapshots").select("id").limit(1);
+      expect(asAnon.error?.code === "42501", `anon insert: ${asAnon.error?.code ?? "allowed"}`);
+      expect(asUser.error?.code === "42501", `user insert: ${asUser.error?.code ?? "allowed"}`);
+      expect(!read.error, `anon read: ${read.error?.message}`);
+      expect((await snapshotRows(deniedSnapshotId)).length === 0, "a refused insert left a row");
+    });
+
+    await check("D7", "wishlist limit: 50 games max", async () => {
+      const rows = Array.from({ length: 49 }, (_, i) => ({ game_id: String(5000 + i), title: `Filler ${i}` }));
+      const fill = await sb.client.from("wishlist_items").insert(rows);
+      expect(!fill.error, `filling: ${fill.error?.message}`);
+      const fiftieth = await sb.client.from("wishlist_items").insert({ game_id: "6000", title: "Fiftieth" });
+      const fiftyFirst = await sb.client.from("wishlist_items").insert({ game_id: "6001", title: "One too many" });
+      expect(!fiftieth.error, `50th item refused: ${fiftieth.error?.message}`);
+      expect(fiftyFirst.error?.message.includes("wishlist_limit"), `51st: ${fiftyFirst.error?.message ?? "allowed"}`);
+      await sb.client.from("wishlist_items").delete().eq("user_id", b.id);
+    });
+
+    // ------------------------------------------------- app (HTTP) ---
+    await check("P1", "logged out: /account and /wishlist redirect to /login", async () => {
+      const acc = await getPage("/account");
+      const wl = await getPage("/wishlist");
+      expect(acc.status === 307 && acc.location.includes("/login?next=%2Faccount"), `/account → ${acc.status} ${acc.location}`);
+      expect(wl.status === 307 && wl.location.includes("/login?next=%2Fwishlist"), `/wishlist → ${wl.status} ${wl.location}`);
+    });
+
+    await check("S1", "A's session cookie opens /account and shows A's email + display name", async () => {
+      const page = await getPage("/account", sa.cookieHeader());
+      expect(page.status === 200, `status ${page.status} ${page.location}`);
+      expect(page.body.includes(a.email), "A's email not on the page");
+      expect(page.body.includes("Integration A"), "display name not on the page");
+    });
+
+    // Snapshot test BEFORE any other visit to the game page: known initial state.
+    await check("H1", "first view of a game page stores exactly one observation: fixed price, store, UTC day", async () => {
+      expect((await snapshotRows(questId)).length === 0, "precondition: a snapshot for this run's game already exists");
+      const dayBefore = utcDay();
+      const page = await getPage(`/game/${questId}`);
+      expect(page.status === 200 && page.body.includes("$12.34"), `game page: status ${page.status}`);
+      const rows = await waitFor(async () => {
+        const found = await snapshotRows(questId);
+        return found.length > 0 ? found : null;
+      });
+      const dayAfter = utcDay();
+      expect(dayBefore === dayAfter, "the run crossed midnight UTC; run it again");
+      expect(rows, "no snapshot row within 15 s");
+      expect(rows.length === 1, `${rows.length} rows`);
+      expect(Number(rows[0].best_price) === expected.questBestPrice, `best_price ${rows[0].best_price}, expected ${expected.questBestPrice}`);
+      expect(rows[0].store_id === expected.questBestStore, `store_id ${rows[0].store_id}, expected ${expected.questBestStore}`);
+      expect(rows[0].captured_on === dayBefore, `captured_on ${rows[0].captured_on}, expected ${dayBefore}`);
+      return `best_price ${rows[0].best_price}, store ${rows[0].store_id}, day ${rows[0].captured_on}`;
+    });
+    const firstSnapshot = (await snapshotRows(questId))[0];
+
+    await check("I4", "/wishlist for A: 'Target reached' only for Quest (12.34 ≤ 15) and Freebie (0 ≤ 0); not Racer, Glitch, Unknown", async () => {
+      const page = await getPage("/wishlist", sa.cookieHeader());
+      expect(page.status === 200, `status ${page.status}`);
+      const shown = visible(page.body);
+      for (const title of [expected.questTitle, expected.racerTitle, expected.glitchTitle, expected.unknownTitle, expected.freebieTitle]) {
+        expect(shown.includes(title), `${title} missing`);
+      }
+      // Each item is one <li>; check the badge per game, not just a total.
+      const items = shown.split("<li").slice(1);
+      const itemOf = (title) => items.find((html) => html.includes(title)) ?? "";
+      const reached = (title) => itemOf(title).includes("Target reached");
+      expect(reached(expected.questTitle) && reached(expected.freebieTitle), "badge missing on Quest or Freebie");
+      expect(!reached(expected.racerTitle) && !reached(expected.glitchTitle) && !reached(expected.unknownTitle), "badge on a game that did not reach its target");
+      expect(itemOf(expected.unknownTitle).includes("Price unavailable"), "Unknown does not say 'Price unavailable'");
+      expect(!/\bFree\b/.test(itemOf(expected.unknownTitle)), "Unknown shows 'Free'");
+      expect(itemOf(expected.glitchTitle).includes("$4.99"), "Glitch does not show $4.99");
+      expect(shown.includes("2 reached your target price"), "summary '2 reached your target price' missing");
+      return "badges on Quest and Freebie only";
+    });
+
+    await check("I5", "/wishlist for B does not contain A's games", async () => {
+      const page = await getPage("/wishlist", sb.cookieHeader());
+      expect(page.status === 200, `status ${page.status}`);
+      expect(!page.body.includes(expected.questTitle), "B sees A's game");
+      expect(page.body.includes("Your wishlist is empty"), "empty state missing");
+    });
+
+    await check("W3", "game page shows the wishlist state for the logged-in user", async () => {
+      const forA = await getPage(`/game/${questId}`, sa.cookieHeader());
+      const forB = await getPage(`/game/${questId}`, sb.cookieHeader());
+      const loggedOut = await getPage(`/game/${questId}`);
+      expect(forA.body.includes("On your wishlist"), "A: 'On your wishlist' missing");
+      expect(forB.body.includes("Add to wishlist"), "B: 'Add to wishlist' missing");
+      expect(loggedOut.body.includes("to add this game to your wishlist"), "logged out: log-in hint missing");
+    });
+
+    await check("H2", "more views the same day keep exactly one, unchanged row", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 3000)); // give after() time to (not) write
+      const rows = await snapshotRows(questId);
+      expect(rows.length === 1, `${rows.length} rows`);
+      expect(rows[0].captured_at === firstSnapshot?.captured_at, "the first observation was replaced");
+    });
+
+    await check("H3", "H1 edge cases: Glitch records $4.99 at store 1; Unknown records nothing; Freebie records a real $0", async () => {
+      const dayBefore = utcDay();
+      for (const id of [glitchId, unknownId, freebieId]) {
+        expect((await snapshotRows(id)).length === 0, `precondition: game ${id} already has a snapshot`);
+        const page = await getPage(`/game/${id}`);
+        expect(page.status === 200, `game ${id}: status ${page.status}`);
+      }
+      const glitch = await waitFor(async () => ((await snapshotRows(glitchId)).length ? snapshotRows(glitchId) : null));
+      const freebie = await waitFor(async () => ((await snapshotRows(freebieId)).length ? snapshotRows(freebieId) : null));
+      expect(utcDay() === dayBefore, "the run crossed midnight UTC; run it again");
+      // The Unknown write would have happened by now: both others were written after it was requested.
+      const unknown = await snapshotRows(unknownId);
+      expect(glitch?.length === 1 && Number(glitch[0].best_price) === expected.glitchBestPrice && glitch[0].store_id === "1", `Glitch: ${JSON.stringify(glitch)}`);
+      expect(freebie?.length === 1 && Number(freebie[0].best_price) === 0, `Freebie: ${JSON.stringify(freebie)}`);
+      expect(unknown.length === 0, `Unknown: ${unknown.length} row(s); an unknown price was stored`);
+      return "Glitch 4.99 @ store 1, Freebie 0.00, Unknown none";
+    });
+
+    await check("S3", "expired access token is refreshed by proxy.ts (new cookie issued, page still works)", async () => {
+      const name = [...sa.jar.keys()].find((k) => k.includes("auth-token"))?.replace(/\.\d+$/, "");
+      const chunks = [...sa.jar.entries()].filter(([k]) => k === name || k.startsWith(`${name}.`)).sort(([x], [y]) => x.localeCompare(y, undefined, { numeric: true }));
+      const raw = chunks.map(([, v]) => v).join("");
+      const session = JSON.parse(Buffer.from(raw.replace(/^base64-/, ""), "base64url").toString("utf8"));
+      session.expires_at = Math.floor(Date.now() / 1000) - 60; // SIMULATED expiry: the token itself is still valid
+      const forged = `${name}=base64-${Buffer.from(JSON.stringify(session)).toString("base64url")}`;
+      const page = await getPage("/account", forged);
+      expect(page.status === 200, `status ${page.status} ${page.location}`);
+      expect(page.headers.getSetCookie().join("\n").includes("auth-token"), "no refreshed session cookie in the response");
+      expect(page.body.includes(a.email), "page did not show the user after refresh");
+      for (const line of page.headers.getSetCookie()) {
+        const [pair] = line.split(";");
+        const [k, ...v] = pair.split("=");
+        if (v.join("=")) sa.jar.set(k, v.join("="));
+        else sa.jar.delete(k);
+      }
+    });
+
+    await check("L1", "logout removes the session; the old cookie shows no account data", async () => {
+      const oldCookie = sa.cookieHeader();
+      const { error } = await sa.client.auth.signOut({ scope: "local" });
+      expect(!error, error?.message);
+      expect(![...sa.jar.keys()].some((k) => k.includes("auth-token")), "session cookie still present after logout");
+      const fresh = await getPage("/account", sa.cookieHeader());
+      expect(fresh.status === 307, `after logout /account → ${fresh.status}`);
+      const replay = await getPage("/account", oldCookie);
+      expect(!replay.body.includes("Member since") && !replay.body.includes("Integration A"), "a copied pre-logout cookie still shows account data");
+      expect(replay.status === 307 || replay.body.includes("/login?next="), "no redirect to /login for the replayed cookie");
+    });
+  } catch (error) {
+    record("SETUP", "test setup", false, error instanceof Error ? error.message : String(error));
+  } finally {
+    app?.stop();
+    await fixtures.close();
+
+    // 4. Clean up and count leftovers.
+    const adapter = supabaseCleanupAdapter(admin);
+    const report = await cleanUp(adapter, ledger, { skipFirstUser: SIMULATE_CLEANUP_FAILURE });
+    console.log(`\nCleanup: deleted ${report.deletedUsers} of ${ledger.userIds.length} test users; snapshot rows checked for game ids ${ledger.gameIds.join(", ")}.`);
+    if (report.ok) {
+      console.log("Cleanup verified: 0 test rows left.");
+    } else {
+      record("CLN", "cleanup left test data behind", false, [...report.errors, ...report.remaining].join("; "));
+      if (SIMULATE_CLEANUP_FAILURE) {
+        const retry = await cleanUp(adapter, ledger);
+        console.log(retry.ok ? "(Simulation) leftovers removed afterwards: 0 test rows left." : `(Simulation) still left: ${retry.remaining.join("; ")}`);
+      }
+    }
+  }
+}
+
+/* --------------------------------------------------------------- run --- */
+
+if (OFFLINE) await runOffline();
+else await runIntegration();
+
+const failed = results.filter((r) => !r.ok).length;
+console.log(`${results.length - failed} passed, ${failed} failed.`);
+process.exitCode = failed ? 1 : 0;

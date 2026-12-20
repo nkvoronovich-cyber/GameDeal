@@ -1,0 +1,130 @@
+# Design decisions
+
+One line per decision: what was chosen and why. Feeds the report's "selection of techniques" section.
+
+- CheapShark is called only from `lib/cheapshark.ts`, marked `import "server-only"`, so the build fails if a Client Component ever imports it and the browser never talks to the external API.
+- Responses are cached with `"use cache"` + `cacheLife({ revalidate: 600 })` instead of `fetch(..., { next: { revalidate: 600 } })`, because this project runs Next.js 16 with Cache Components, where the old fetch option no longer caches; the 10-minute lifetime is the same.
+- The store list is cached for a day (`cacheLife("days")`) because store names and logos almost never change, which saves one API call per page.
+- Every request sends a descriptive `User-Agent` (configurable via `CHEAPSHARK_USER_AGENT`) because CheapShark rejects generic clients with HTTP 400.
+- CheapShark responses are validated with zod as well as user input, so unexpected API changes fail loudly in one place and prices become real numbers instead of strings.
+- User input (`?q=`, `[id]`) is validated twice: pages use `safeParse` to show friendly messages, and `lib/cheapshark.ts` uses `parse` as a second line of defence before building any URL.
+- Game ids must be positive integers (`/^[1-9]\d{0,9}$/`); anything else returns the 404 page without calling CheapShark.
+- Buy-or-Wait rule lives in a pure function in `lib/dealLogic.ts` so it is easy to explain, test and reuse later on the wishlist.
+- Buy-or-Wait compares prices in whole cents, because floating-point maths makes `2.28 × 1.1 = 2.5080000000000005`.
+- "GOOD DEAL" uses the highest Deal Rating among the game's current offers, because CheapShark's rating also weighs store and reviews, so the best-rated offer is not always the cheapest one.
+- Deal Rating comes from an extra cached `/deals?title=…&exact=1` lookup, because the game-details endpoint does not include it; if that lookup fails the page still works and the badge falls back to BUY/WAIT only.
+- Store links use CheapShark's `/redirect?dealID=` URL, as CheapShark asks API users to do, with `rel="nofollow noopener noreferrer"`.
+- Home and search pages catch CheapShark errors inline and show a message, so the search bar stays usable when the API is down; the game page uses a route `error.tsx` with a Try again button because the page is useless without its data.
+- Loading states: `<Suspense>` with skeletons on home and search (so the heading and search bar render immediately), `loading.tsx` on the game page (whole page depends on one request).
+- Search results use `<Suspense key={query}>` so the skeleton shows again for every new search instead of leaving old results on screen.
+- Search result pages are `noindex, follow`: they are thin, endless variations; game pages are what search engines should index.
+- Game pages set a canonical URL and Open Graph title, description and image from the game's data, so shared links show a proper preview.
+- The search bar uses `next/form`: a plain GET form that works without JavaScript, upgraded to client-side navigation when JS is available.
+- Images use `next/image` with `unoptimized`, because thumbnails come from many different store CDNs that would all need whitelisting for the optimizer; they are already small.
+- Store logos have empty `alt=""` because the store name is written right next to them; game covers have descriptive alt text.
+- Buy-or-Wait verdict is written as text inside a coloured badge, not shown by colour alone, so it works for colour-blind users and screen readers.
+- Mobile-first list rows: smaller thumbnail and two-line titles under 640 px, single-line titles with bigger thumbnails above it (checked at 360 px and 1280 px).
+- Root layout has a "Skip to content" link and a single `<main>` landmark for keyboard and screen-reader users; each page has exactly one `<h1>`.
+- `.env.example` is excluded from the `.env*` ignore rule so the template can be committed while real secrets stay ignored.
+
+## Authentication and database (stage 2)
+
+- Supabase Auth with `@supabase/ssr` stores the session in cookies (not localStorage) so the server can read it during server-side rendering and protect pages before any HTML is sent.
+- Supabase session cookies are not HttpOnly (the library's design, so a browser client could also read them); mitigations are short-lived access tokens (1 h), SameSite=Lax, no third-party scripts, and React's automatic output escaping against XSS.
+- Session refresh runs in `proxy.ts` (Next.js 16's new name for middleware) because Server Components cannot set cookies, so the proxy is the one place that can store refreshed tokens before the page renders.
+- Protected routes are checked twice: `proxy.ts` gives a fast redirect, and `requireUser()` in each page and action verifies the user with the Auth server, because Next.js documents that a proxy alone must not be the only authorization check.
+- `getUser()` (asks the Auth server, notices revoked sessions) protects pages and actions; `getClaims()` (verifies the JWT locally, faster) is used only for cosmetic header links.
+- All auth logic sits in one Data Access Layer file (`lib/auth.ts`) so the security rule "every protected page calls requireUser" is easy to review.
+- Sign-up, login and logout are Server Actions instead of browser-side Supabase calls: no auth code runs in the browser, forms work without JavaScript, and Next.js only accepts them as same-origin POST requests (CSRF protection).
+- No browser Supabase client (`lib/supabase/client.ts`) yet, because nothing in the UI needs one; it will be added only when a feature does.
+- Email confirmation is required, so nobody can register with someone else's address.
+- The confirmation link uses `token_hash` + `verifyOtp` (custom email template) rather than the default PKCE `code` link, because it also works when the email is opened on another device; `/auth/confirm` still accepts `code` as a fallback.
+- Sign-up always answers "check your email" and login always says "email or password is incorrect", so the forms cannot be used to discover which emails have accounts (user enumeration).
+- Passwords: 8–72 characters, no composition rules, following NIST SP 800-63B (length matters more than symbols); 72 is the bcrypt limit used by Supabase.
+- `?next=` after login only accepts same-site paths (`safeNextPath`), preventing open-redirect phishing links.
+- Logout is a POST form (Server Action) with `scope: "local"`: a GET link could be triggered by another site, and "local" logs out only this device.
+- Auth pages and account pages are `noindex`; they have no value in search results.
+- Database security uses two layers: explicit GRANTs (which operations a role may attempt, including column-level grants) and RLS policies (which rows), because Supabase grants all privileges to API roles on new tables by default.
+- RLS policies use `(select auth.uid())` rather than `auth.uid()`, so Postgres evaluates it once per query instead of once per row (Supabase performance guidance).
+- `profiles` rows are created by a `security definer` trigger on `auth.users` with an empty `search_path`, so clients need no insert rights and cannot create fake profiles.
+- `wishlist_items.user_id` defaults to `auth.uid()` and the policies use `with check`, so a row can never be written for another user even if the app sent a wrong id.
+- Data rules are duplicated as CHECK constraints (game id format, title length, price ≥ 0), so the database stays valid even if a bug bypasses zod.
+- `price_snapshots` is readable by everyone but writable only by the server's secret key (service role), so nobody holding the public key can insert fake prices.
+- Price history keeps one real observation per game per UTC day (unique constraint + `on conflict do nothing`), which bounds table growth and is enough resolution for a price chart.
+- Snapshots are written with Next.js `after()`, so recording never slows down the game page and a database error never breaks it.
+- No historical prices are generated or backfilled: CheapShark has no history endpoint, and invented data would make the chart and the report dishonest.
+- Without Supabase environment variables the site still runs: price pages work and auth pages say "not configured", so a fresh clone or a missing variable does not take the whole site down.
+- Auth helpers call `connection()` first so that user-specific pages are always rendered per request, regardless of which environment variables existed at build time.
+- RLS was tested with a SQL script (`supabase/tests/rls_check.sql`) that impersonates two users and an anonymous visitor inside a rolled-back transaction, so the same test can be re-run in the Supabase SQL Editor and nothing is left behind.
+- The RLS test was itself checked by deliberately weakening a policy and confirming the script fails (a test that cannot fail proves nothing).
+
+## Wishlist (stage 2)
+
+- Wishlist changes are Server Actions that call `requireUser()` and validate with zod themselves; they never trust that the page or the proxy already checked.
+- Wishlist writes use the user's own session, not the secret key, so Row Level Security protects them; a bug in our code cannot touch another user's rows.
+- The game title and cover saved in the wishlist are looked up from CheapShark on the server by id, not taken from hidden form fields that a user could edit.
+- The forms work through `useActionState` and return a `{ ok, message }` object instead of throwing, so expected problems ("limit reached", "invalid price") show next to the field.
+- After a change the action calls `refresh()` (re-render the current page) and `revalidatePath('/wishlist')` (drop a prefetched copy), instead of client-side state, so the server stays the single source of truth.
+- Adding a game that is already on the list is treated as success (unique-violation 23505 is ignored), which makes double clicks harmless.
+- "Target reached" means best price ≤ target, compared in whole cents like the Buy-or-Wait rule, so 0.1 + 0.2 style rounding cannot flip it.
+- The target price accepts "9.99" and "9,99" (European keyboards), at most 2 decimals, below 1,000,000 (the column is numeric(8,2)); empty clears the target.
+- A wishlist holds at most 50 games, enforced by a database trigger (clients can bypass the app) and mirrored in the UI; 50 keeps the page at two CheapShark requests.
+- Wishlist prices come from CheapShark's multi-id lookup (`/games?ids=`, 25 ids per request, cached 10 min) instead of one request per game, to respect the rate limit.
+- If CheapShark is down, the wishlist still lists the games and only the prices say "unavailable": the user's own data should not depend on a third-party service.
+- Unit tests use Node's built-in test runner (`node --test`, which runs TypeScript directly) instead of adding Jest or Vitest, so there is no extra dependency to explain.
+- The integration test creates confirmed users through the Admin API and deletes them afterwards, so it can run repeatedly without sending emails or leaving data behind.
+- Known limitation, accepted: logout ends the session on the Auth server, but an already-issued access token stays valid until it expires (≤ 1 hour). Protected pages call `getUser()`, so they refuse it; only the cosmetic header (local `getClaims()`) and the Data API (still limited by RLS to that user's rows) accept it. Shorter token lifetime (Auth settings) is the trade-off lever.
+
+## Visual design (stage 2, "departure board")
+
+- The look is based on airport departure boards: games are "departures", Buy or Wait is the "status" column. A real-world metaphor gives every styling choice a reason, instead of template defaults.
+- Deal Rating is shown as RPG loot rarity (common, rare, epic, legendary); "epic" starts at 8, the same threshold as the GOOD DEAL verdict, so the two never disagree. The word and number are always written, never colour alone (WCAG 1.4.1).
+- The game page shows a till-style "receipt" for the best offer (normal price, discount, you pay, you save, distance to the all-time low), computed in whole cents.
+- All colours, text sizes and fonts are named tokens in `app/globals.css` (`@theme`); components use only these names, so the design can be changed in one place.
+- Spacing follows an 8px grid (4px for small details), as in Material Design and Müller-Brockmann's *Grid Systems in Graphic Design*; Tailwind's 4px scale makes this a rule of "even steps only".
+- Text sizes follow a modular scale with ratio 1.25 (13/16/20/25/31 px), after Bringhurst's *The Elements of Typographic Style* and Tim Brown's "More Meaningful Typography"; body text is 16px with line height 1.5 (WCAG 1.4.12).
+- Paragraphs are limited to about 65 characters per line (`max-w-prose`), within Bringhurst's 45–75 range.
+- Every text colour has at least 4.5:1 contrast on every background (WCAG 2.2 AA), checked with a script; input borders have at least 3:1 (WCAG 1.4.11).
+- Buttons, links in the header and list rows are at least 48px tall (Material 48dp, Apple HIG 44pt, WCAG 2.5.8).
+- Prices use monospace tabular numerals so digits line up in columns, like a board or a receipt.
+- Fonts: IBM Plex Sans and IBM Plex Mono (open licence, designed as a pair for interfaces), loaded with `next/font` so they are served from our domain with no layout shift.
+- One dark theme only: the board look depends on it, and one well-tested theme is better than two half-tested ones.
+- Square corners and thin lines instead of rounded cards and shadows: this was the most visible "template" signature of the old design.
+- One focus style for the whole site (2px yellow outline) in the base CSS, instead of repeating focus classes on every element (WCAG 2.4.7).
+- Home page carousel of the top 3 deals, chosen by the student despite usability research against carousels (Nielsen Norman Group), and made safe: no auto-rotation (WCAG 2.2.2), arrows, dots and arrow keys (W3C ARIA carousel pattern), and every slide's game is also in the board below.
+- The carousel slides with CSS scroll-snap (swipe works without JavaScript); a small Client Component only adds buttons, dots, keys and the counter. No carousel library.
+- Large artwork comes from Steam's "library hero" image, built from the Steam app id. A HEAD request (cached for a day) checks it exists; games without it are skipped in the carousel and get the small cover on the game page.
+- Only Steam's image path is allowed through the Next.js image optimizer (`images.remotePatterns`), so 3840px artwork is resized per screen; small covers from many store CDNs stay `unoptimized`.
+- The first carousel image and the game-page banner load eagerly with high fetch priority (they are the largest visible element); other slides load lazily. Next.js 16 deprecated `priority` for this.
+- The carousel's verdicts are computed from real data (each game's all-time low), so the home page never shows an invented status; the board shows the discount instead, because the deals list has no all-time low.
+- Game artwork belongs to its publishers; it is used to identify the game, like store and deal sites do, and the footer says so.
+- Price-history recording moved into its own component that waits for a real request (`connection()`), because Next.js would otherwise run it while prerendering the page, which is not a real observation.
+
+## Test isolation (audit task M9)
+
+- Write-capable tests run only against a separate, disposable Supabase project named in `.env.integration`, never the `.env.local` project: a test that creates users and rows must not be able to damage or pollute real data.
+- The target is approved by pure code with no network (`tests/integration/target.mjs`), so the refusal can be unit-tested offline and happens before any request.
+- Approval needs the project ref typed twice (URL and `IT_DISPOSABLE_CONFIRM`), so pointing the test at a project is always a deliberate act, not a copy-paste accident.
+- The runner reads only the two public values from `.env.local`, just to recognise and refuse the live project; it never loads the live secret key.
+- A read-only preflight refuses a project that holds accounts not created by the test: the strongest sign that a project is not disposable.
+- The runner starts its own app with `NODE_ENV=test`, because in test mode Next.js does not load `.env.local`; all settings are passed explicitly. The old `APP_URL` option (test whatever app is running) was removed: its backend could not be verified.
+- CheapShark is replaced in tests by a local fixture server with fixed prices, so expected results are known in advance and the test sends no traffic to CheapShark. The app accepts `CHEAPSHARK_API_BASE` only as a 127.0.0.1 address and stops on any other value.
+- Fixture game ids are unique to each run, so a leftover row or a cached response from an earlier run cannot make a run pass.
+- Background writes (`after()`) are checked with bounded polling (at most 15 s), not a fixed sleep: fast when it works, a clear failure when it does not.
+- Cleanup is proven by counting leftovers after deleting, including the shared `price_snapshots` rows; leftovers fail the run and are named by id, never with keys.
+- The SQL test refuses to run unless the project carries a `gamedeal_disposable` schema marker, which only the test project gets.
+- The test project gets a few extra rights for the secret key (read profiles/wishlist, delete own snapshots) from `supabase/tests/disposable_setup.sql`, not from the migrations: newer Supabase projects grant `service_role` nothing by default, the app needs only `insert` on `price_snapshots`, and test-only rights must not reach the live schema.
+- Text checks on pages count only visible HTML (outside `<script>`), because React embeds a second copy of the page data in script tags.
+
+## Unknown is not zero (audit task H1)
+
+- CheapShark values are checked before they become numbers (`lib/cheapsharkParse.ts`): a price must be a plain decimal with at most 2 decimals and at most 999999.99 (the database's numeric(8,2)); `z.coerce.number()` was dropped because it turns null, "" and false into 0.
+- An offer without a valid price is left out and counted, and the page says how many: showing a made-up price is worse than showing fewer offers.
+- Each record is checked on its own (`safeParse` per row), so one malformed record never discards the other games or deals.
+- The all-time low, the normal price and the Deal Rating are optional and independent: when missing they are `null`, and the parts that need them (BUY, "above all-time low", discount, rarity) are simply not shown.
+- Without a known all-time low the verdict can be GOOD DEAL (rating) or WAIT, never BUY, and its reason never claims a comparison with the low.
+- Ratings are matched to offers by deal id, not store id (two editions at one store have different deals), and the verdict uses the best rating among the current offers only, so a rating of an expired deal cannot change it. Checked against the real API: all 4 deal ids of LEGO Batman match between /games and /deals.
+- The discount percent is computed from the two prices shown instead of trusting CheapShark's separate "savings" field, so the numbers on screen always agree.
+- The snapshot writer re-checks price, store id and game id itself (second line of defence), so only real observations reach price history.
+- Types are `number | null` instead of `number`, so TypeScript lists every place that assumed a price is always known.
+- Large monospace type is used only for real prices; "Price unavailable" and "Unknown" are written in normal text, so a big number always means a known price (and the words fit at 360 px).
